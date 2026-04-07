@@ -1,0 +1,352 @@
+---
+title: "Model syntax"
+description: "Complete reference for Casbin model files: sections, tokens, policy effect expressions, matcher functions, and advanced syntax."
+---
+
+A Casbin model file is an INI-style configuration that defines the shape of access control for your application. It has four required sections and one optional section. Everything about how requests are structured, how policies are matched, and how multiple matching rules combine into a final allow/deny decision lives in this file.
+
+<CardGroup cols={2}>
+  <Card title="ACL model" icon="list" href="/models/acl">
+    Minimal working model example
+  </Card>
+  <Card title="RBAC model" icon="users" href="/models/rbac">
+    Model with role inheritance
+  </Card>
+  <Card title="ABAC model" icon="tag" href="/models/abac">
+    Model with attribute conditions
+  </Card>
+  <Card title="Policy files" icon="file-text" href="/policy/policy-file">
+    Policy storage and CSV format
+  </Card>
+</CardGroup>
+
+---
+
+## File structure
+
+A model file contains sections delimited by `[section_name]` headers. Each section holds one or more key-value assignments.
+
+```ini
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+```
+
+The four **required** sections are `request_definition`, `policy_definition`, `policy_effect`, and `matchers`. The `role_definition` section is optional and only needed for RBAC models.
+
+---
+
+## Section reference
+
+### `[request_definition]`
+
+Defines the fields of an enforcement request. The key `r` is the standard token; use `r2`, `r3`, and so on for multiple request types.
+
+```ini
+[request_definition]
+r = sub, obj, act
+```
+
+Each comma-separated name becomes a field accessible as `r.<name>` in the matcher expression. You can use any field names:
+
+```ini
+r = subject, resource, operation   # verbose names
+r = sub, dom, obj, act             # four-field request with domain
+r = sub, act                       # no resource field
+r = obj, act                       # no subject field
+```
+
+### `[policy_definition]`
+
+Defines the fields of a policy row stored in the policy file or adapter. The key `p` is standard; use `p2`, `p3` for multiple policy types.
+
+```ini
+[policy_definition]
+p = sub, obj, act
+```
+
+Policy rows in the CSV file must match this field order:
+
+```csv
+p, alice, data1, read
+```
+
+An optional `eft` field enables explicit effect control:
+
+```ini
+p = sub, obj, act, eft
+```
+
+```csv
+p, alice, data1, read, allow
+p, alice, data1, write, deny
+```
+
+When `eft` is omitted from a policy row, Casbin treats it as `allow`.
+
+### `[role_definition]`
+
+Declares role inheritance functions. This section is only present in RBAC models.
+
+```ini
+[role_definition]
+g = _, _
+```
+
+`g = _, _` creates a two-argument function for user-to-role assignment. `g = _, _, _` creates a three-argument function that adds domain scoping.
+
+Multiple role functions are supported for resource roles:
+
+```ini
+[role_definition]
+g = _, _
+g2 = _, _
+```
+
+`g` is used in the matcher as `g(r.sub, p.sub)` and `g2` as `g2(r.obj, p.obj)`.
+
+### `[policy_effect]`
+
+A single expression that aggregates the effects of all matching policy rows into a final boolean decision.
+
+```ini
+[policy_effect]
+e = some(where (p.eft == allow))
+```
+
+See the [policy effect expressions](#policy-effect-expressions) section below for all available options.
+
+### `[matchers]`
+
+A boolean expression evaluated for each policy row against the current request. When the expression is `true`, the policy row is considered a match and its effect is included in the policy effect evaluation.
+
+```ini
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+```
+
+Matchers have access to `r.*` (request fields), `p.*` (policy fields), all built-in functions, and role functions `g`, `g2`, etc.
+
+---
+
+## Token prefix conventions
+
+| Prefix | Section | Example |
+|---|---|---|
+| `r` | `request_definition` | `r.sub`, `r.obj`, `r.act` |
+| `p` | `policy_definition` | `p.sub`, `p.obj`, `p.act`, `p.eft` |
+| `e` | `policy_effect` | `e = some(where (p.eft == allow))` |
+| `m` | `matchers` | `m = r.sub == p.sub && ...` |
+| `g` | `role_definition` | `g(r.sub, p.sub)` |
+
+Numbered suffixes (`r2`, `p2`, `g2`) indicate secondary definitions of the same type.
+
+---
+
+## Policy effect expressions
+
+The policy effect expression aggregates results across all policy rows that match the current request. Casbin provides four built-in effect expressions.
+
+### `some(where (p.eft == allow))`
+
+Allow if at least one matching rule has effect `allow`. This is the most common expression and the default for ACL and RBAC models.
+
+```ini
+e = some(where (p.eft == allow))
+```
+
+### `!some(where (p.eft == deny))`
+
+Allow unless at least one matching rule has effect `deny`. Access is granted by default when no deny rule matches.
+
+```ini
+e = !some(where (p.eft == deny))
+```
+
+### `some(where (p.eft == allow)) && !some(where (p.eft == deny))`
+
+Allow when there is at least one matching allow rule **and** no matching deny rule. Deny rules override allow rules. Used in the deny-override RBAC model.
+
+```ini
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+```
+
+### `priority(p.eft) || deny`
+
+Evaluate matching policy rows in order and return the effect of the first match. If no rule matches, deny. Used in the priority model.
+
+```ini
+e = priority(p.eft) || deny
+```
+
+<Tip>
+For `priority(p.eft) || deny` to work as expected, policy rows must be sorted by priority before evaluation. Casbin sorts them automatically when `SortPoliciesBySubjectHierarchy` detects this effect expression.
+</Tip>
+
+---
+
+## Built-in matcher functions
+
+These functions are registered automatically and available in any matcher expression. They are defined in `model/function.go`.
+
+### Path matching
+
+| Function | Description |
+|---|---|
+| `keyMatch(str, pattern)` | Matches a URL path against a pattern. `*` matches any sequence of characters in a single path segment. |
+| `keyMatch2(str, pattern)` | Matches using `:name` named parameters (Express-style). |
+| `keyMatch3(str, pattern)` | Matches using `{name}` named parameters. |
+| `keyMatch4(str, pattern)` | Like `keyMatch3` but also extracts named parameter values for comparison. |
+| `keyMatch5(str, pattern)` | Extended key matching with `*` and `**` wildcard support. |
+
+```ini
+# Match /alice_data/* and /alice_data/resource1
+m = r.sub == p.sub && keyMatch(r.obj, p.obj) && regexMatch(r.act, p.act)
+```
+
+```csv
+p, alice, /alice_data/*, GET
+p, alice, /alice_data/resource1, POST
+```
+
+### Key extraction helpers
+
+| Function | Description |
+|---|---|
+| `keyGet(str, pattern)` | Returns the value matched by `*` in a `keyMatch` pattern. |
+| `keyGet2(str, pattern, name)` | Returns the value of a named `:param` from `keyMatch2`. |
+| `keyGet3(str, pattern, name)` | Returns the value of a named `{param}` from `keyMatch3`. |
+
+### Other matching functions
+
+| Function | Description |
+|---|---|
+| `regexMatch(str, pattern)` | Returns true if `str` matches the regular expression `pattern`. |
+| `ipMatch(ip, cidr)` | Returns true if `ip` falls within the CIDR range. Supports both IPv4 and IPv6. |
+| `globMatch(str, pattern)` | Returns true if `str` matches the glob pattern. |
+
+```ini
+# IP-based matcher
+m = r.sub == p.sub && ipMatch(r.obj, p.obj)
+```
+
+```csv
+p, alice, 192.168.1.0/24, access
+```
+
+---
+
+## Multi-line matchers
+
+Long matcher expressions can be split across multiple lines using a backslash continuation:
+
+```ini
+[matchers]
+m = g(r.sub, p.sub) \
+  && r.dom == p.dom \
+  && r.obj == p.obj \
+  && r.act == p.act
+```
+
+Each continued line must end with `\` except the last. Indentation on continuation lines is ignored.
+
+---
+
+## The `eval()` function
+
+`eval()` evaluates a string expression in the context of the current request and policy row. Its primary use is rule-based ABAC, where conditions are stored in policy rows rather than the model.
+
+```ini
+[matchers]
+m = eval(p.sub_rule) && r.obj == p.obj && r.act == p.act
+```
+
+```csv
+p, r.sub.Age > 18, /data1, read
+p, r.sub.Age < 60, /data2, write
+```
+
+At evaluation time, `p.sub_rule` is `r.sub.Age > 18`. The `eval()` call substitutes `r.sub` with the actual request subject and evaluates the result as a boolean.
+
+<Warning>
+`eval()` executes arbitrary expressions. Only store rules that originate from trusted sources (for example, application administrators), not end users.
+</Warning>
+
+---
+
+## The `in` operator
+
+The `in` operator tests slice membership. It is supported in matcher expressions and inside `eval()` strings.
+
+```ini
+[matchers]
+m = r.act in (p.act) || r.sub in (p.sub)
+```
+
+Use parentheses (not square brackets) around the collection. Casbin automatically converts `[` and `]` to `(` and `)` in matcher values, but using parentheses directly is clearer.
+
+In attribute-based matchers with struct fields:
+
+```go
+// Matcher string set programmatically
+matcher := `"moderator" IN r.sub.Roles`
+```
+
+The `Roles` field must be `[]interface{}` for the evaluator to iterate it correctly.
+
+---
+
+## Custom functions
+
+Register application-specific functions on the enforcer to use them in matchers:
+
+```go
+func customMatch(args ...interface{}) (interface{}, error) {
+    str := args[0].(string)
+    pattern := args[1].(string)
+    // ... custom logic
+    return strings.HasPrefix(str, pattern), nil
+}
+
+e.AddFunction("customMatch", customMatch)
+```
+
+```ini
+[matchers]
+m = customMatch(r.obj, p.obj) && r.act == p.act
+```
+
+Custom functions have the signature `func(args ...interface{}) (interface{}, error)`. The returned `interface{}` value is coerced to `bool` in the matcher expression.
+
+---
+
+## Minimal valid model
+
+A model file is valid as long as it contains all four required sections with non-empty values:
+
+```ini
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+```
+
+Loading a model that is missing any of these four sections returns an error: `missing required sections: <section_name>`.

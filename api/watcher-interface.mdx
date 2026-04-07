@@ -1,0 +1,229 @@
+---
+title: 'Watcher interface'
+description: 'Reference for implementing and using Casbin watchers to synchronize policy changes across multiple enforcer instances.'
+---
+
+A watcher lets multiple enforcer instances — typically running in separate processes or machines — stay in sync when policy changes occur. When one instance mutates the policy, the watcher notifies all other instances to reload.
+
+See [Watchers](/policy/watchers) for an overview of available community watchers.
+
+---
+
+## Interfaces
+
+### Watcher
+
+The base interface. Sufficient for most use cases.
+
+```go
+type Watcher interface {
+    // SetUpdateCallback sets the function to call when another instance
+    // signals a policy change. A classic callback is Enforcer.LoadPolicy.
+    SetUpdateCallback(func(string)) error
+    // Update signals all other instances to refresh their policy.
+    // Called after SavePolicy, AddPolicy, RemovePolicy, etc.
+    Update() error
+    // Close stops the watcher and releases resources.
+    // The callback will not be called after Close returns.
+    Close()
+}
+```
+
+When you call `e.SetWatcher(w)` with a plain `Watcher`, Casbin automatically sets the update callback to `e.LoadPolicy`. You can override this by calling `w.SetUpdateCallback(...)` after `SetWatcher`.
+
+---
+
+### WatcherEx
+
+An extended watcher that receives operation-specific notifications. Implement this when you need fine-grained control over what each instance reloads.
+
+```go
+type WatcherEx interface {
+    Watcher
+    // UpdateForAddPolicy is called after Enforcer.AddPolicy().
+    UpdateForAddPolicy(sec, ptype string, params ...string) error
+    // UpdateForRemovePolicy is called after Enforcer.RemovePolicy().
+    UpdateForRemovePolicy(sec, ptype string, params ...string) error
+    // UpdateForRemoveFilteredPolicy is called after Enforcer.RemoveFilteredNamedPolicy().
+    UpdateForRemoveFilteredPolicy(sec, ptype string, fieldIndex int, fieldValues ...string) error
+    // UpdateForSavePolicy is called after Enforcer.SavePolicy().
+    UpdateForSavePolicy(model model.Model) error
+    // UpdateForAddPolicies is called after Enforcer.AddPolicies().
+    UpdateForAddPolicies(sec string, ptype string, rules ...[]string) error
+    // UpdateForRemovePolicies is called after Enforcer.RemovePolicies().
+    UpdateForRemovePolicies(sec string, ptype string, rules ...[]string) error
+}
+```
+
+<Note>
+When a `WatcherEx` is registered, Casbin does **not** set a default update callback. Each `Update*` method is responsible for notifying peers in whatever way the watcher implementation chooses (e.g., publishing to Redis Pub/Sub).
+</Note>
+
+---
+
+### UpdatableWatcher
+
+An additional interface for watchers that support `UpdatePolicy` / `UpdatePolicies` notifications.
+
+```go
+type UpdatableWatcher interface {
+    Watcher
+    // UpdateForUpdatePolicy is called after Enforcer.UpdatePolicy().
+    UpdateForUpdatePolicy(sec string, ptype string, oldRule, newRule []string) error
+    // UpdateForUpdatePolicies is called after Enforcer.UpdatePolicies().
+    UpdateForUpdatePolicies(sec string, ptype string, oldRules, newRules [][]string) error
+}
+```
+
+---
+
+## Registering a watcher
+
+```go
+func (e *Enforcer) SetWatcher(watcher persist.Watcher) error
+```
+
+Registers a watcher with the enforcer. For a plain `Watcher`, Casbin sets the update callback to `e.LoadPolicy` automatically.
+
+```go
+w, err := rediswatcher.NewWatcher("localhost:6379")
+if err != nil {
+    log.Fatal(err)
+}
+err = e.SetWatcher(w)
+```
+
+To use a custom callback instead of `LoadPolicy`:
+
+```go
+err = e.SetWatcher(w)
+w.SetUpdateCallback(func(msg string) {
+    fmt.Println("policy changed:", msg)
+    _ = e.LoadPolicy()
+})
+```
+
+<Tip>
+Call `e.EnableAutoNotifyWatcher(false)` to suppress watcher notifications during bulk policy operations, then call `e.SavePolicy()` once when done to notify all peers in a single message.
+</Tip>
+
+---
+
+## Custom watcher skeleton
+
+```go
+package mywatcher
+
+import (
+    "sync"
+
+    "github.com/casbin/casbin/v3/model"
+    "github.com/casbin/casbin/v3/persist"
+)
+
+// Watcher implements persist.WatcherEx using a fictional message broker.
+type Watcher struct {
+    mu       sync.Mutex
+    callback func(string)
+    broker   *MyBroker
+    done     chan struct{}
+}
+
+func NewWatcher(brokerAddr string) (persist.WatcherEx, error) {
+    broker, err := connectBroker(brokerAddr)
+    if err != nil {
+        return nil, err
+    }
+    w := &Watcher{
+        broker: broker,
+        done:   make(chan struct{}),
+    }
+    go w.listen()
+    return w, nil
+}
+
+// SetUpdateCallback stores the callback Casbin provides.
+func (w *Watcher) SetUpdateCallback(cb func(string)) error {
+    w.mu.Lock()
+    defer w.mu.Unlock()
+    w.callback = cb
+    return nil
+}
+
+// Update publishes a generic "policy changed" message.
+func (w *Watcher) Update() error {
+    return w.broker.Publish("casbin:update", "")
+}
+
+// Close stops the background listener.
+func (w *Watcher) Close() {
+    close(w.done)
+    w.broker.Close()
+}
+
+// listen receives messages from the broker and invokes the callback.
+func (w *Watcher) listen() {
+    ch := w.broker.Subscribe("casbin:update")
+    for {
+        select {
+        case msg := <-ch:
+            w.mu.Lock()
+            cb := w.callback
+            w.mu.Unlock()
+            if cb != nil {
+                cb(msg)
+            }
+        case <-w.done:
+            return
+        }
+    }
+}
+
+// WatcherEx methods — publish operation-specific messages.
+
+func (w *Watcher) UpdateForAddPolicy(sec, ptype string, params ...string) error {
+    return w.broker.Publish("casbin:add_policy", sec+":"+ptype)
+}
+
+func (w *Watcher) UpdateForRemovePolicy(sec, ptype string, params ...string) error {
+    return w.broker.Publish("casbin:remove_policy", sec+":"+ptype)
+}
+
+func (w *Watcher) UpdateForRemoveFilteredPolicy(sec, ptype string, fieldIndex int, fieldValues ...string) error {
+    return w.broker.Publish("casbin:remove_filtered", sec+":"+ptype)
+}
+
+func (w *Watcher) UpdateForSavePolicy(m model.Model) error {
+    return w.broker.Publish("casbin:save_policy", "")
+}
+
+func (w *Watcher) UpdateForAddPolicies(sec string, ptype string, rules ...[]string) error {
+    return w.broker.Publish("casbin:add_policies", sec+":"+ptype)
+}
+
+func (w *Watcher) UpdateForRemovePolicies(sec string, ptype string, rules ...[]string) error {
+    return w.broker.Publish("casbin:remove_policies", sec+":"+ptype)
+}
+```
+
+### Registering the custom watcher
+
+```go
+w, err := mywatcher.NewWatcher("broker:6379")
+if err != nil {
+    log.Fatal(err)
+}
+err = e.SetWatcher(w)
+```
+
+Because `mywatcher.Watcher` implements `WatcherEx`, Casbin will call the appropriate `Update*` method for each operation instead of the generic `Update`.
+
+---
+
+## Watcher interface selection guide
+
+| Scenario | Interface to implement |
+|---|---|
+| Simple "reload everything on any change" | `Watcher` |
+| Different handling per mutation type | `WatcherEx` |
+| Also need update (replace rule) notifications | `WatcherEx` + `UpdatableWatcher` |

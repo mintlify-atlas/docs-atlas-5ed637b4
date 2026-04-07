@@ -1,0 +1,188 @@
+---
+title: "Watchers"
+description: "Use watchers to keep policy synchronized across multiple Casbin instances in a distributed deployment."
+---
+
+In a horizontally scaled application you may run many instances of Casbin simultaneously. When one instance modifies policy (adds a rule, removes a rule, saves the whole policy), the other instances must reload their in-memory copy to stay consistent. **Watchers** solve this problem by providing a publish-subscribe mechanism: after a policy change, the modifying instance notifies all others to reload.
+
+## How watchers work
+
+<Steps>
+  <Step title="Register the watcher">
+    Attach a watcher to your enforcer with `SetWatcher`. Casbin immediately registers a default callback that calls `LoadPolicy` on the current instance when a notification arrives.
+  </Step>
+  <Step title="Policy change occurs">
+    Your application calls an API such as `AddPolicy`, `RemovePolicy`, or `SavePolicy` on one enforcer instance.
+  </Step>
+  <Step title="Watcher notifies peers">
+    If `EnableAutoNotifyWatcher` is active (it is by default), Casbin calls `watcher.Update()` after the change. The watcher publishes a notification to a shared channel (e.g., Redis Pub/Sub, etcd, Kafka).
+  </Step>
+  <Step title="Peers reload">
+    Every other instance that subscribed to the same channel receives the notification and runs its update callback — typically `e.LoadPolicy()` — to refresh its in-memory rules.
+  </Step>
+</Steps>
+
+## The `Watcher` interface
+
+```go
+// Watcher is the interface for Casbin watchers.
+type Watcher interface {
+    // SetUpdateCallback sets the callback function that the watcher will call
+    // when the policy in DB has been changed by other instances.
+    // A classic callback is Enforcer.LoadPolicy().
+    SetUpdateCallback(func(string)) error
+    // Update calls the update callback of other instances to synchronize their policy.
+    // It is usually called after changing the policy in DB, like Enforcer.SavePolicy(),
+    // Enforcer.AddPolicy(), Enforcer.RemovePolicy(), etc.
+    Update() error
+    // Close stops and releases the watcher, the callback function will not be called any more.
+    Close()
+}
+```
+
+## Setting up a watcher
+
+The example below sketches how to wire any `Watcher` implementation to an enforcer:
+
+```go
+package main
+
+import (
+    "log"
+    "github.com/casbin/casbin/v3"
+    // Replace with your chosen watcher package, e.g.:
+    // watcher "github.com/casbin/redis-watcher/v2"
+)
+
+func main() {
+    e, err := casbin.NewEnforcer("model.conf", "policy.csv")
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    // Construct a watcher from your chosen implementation.
+    w, err := newMyWatcher()
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    // Attach the watcher. Casbin registers a default callback that reloads
+    // policy when a notification arrives from another instance.
+    if err := e.SetWatcher(w); err != nil {
+        log.Fatal(err)
+    }
+
+    // Optional: override the default callback with a custom function.
+    _ = w.SetUpdateCallback(func(msg string) {
+        log.Printf("policy changed: %s", msg)
+        _ = e.LoadPolicy()
+    })
+
+    // Policy changes now automatically notify other instances.
+    e.AddPolicy("alice", "data1", "write")
+}
+```
+
+<Note>
+  `SetWatcher` registers the default `LoadPolicy` callback automatically. Only
+  call `SetUpdateCallback` afterward if you need custom behavior beyond a plain
+  reload.
+</Note>
+
+## `WatcherEx` — operation-aware notifications
+
+The basic `Watcher.Update()` method sends a single opaque notification. `WatcherEx` extends this with fine-grained methods, one for each type of policy mutation. This lets receiving instances apply only the delta rather than reloading the entire policy:
+
+```go
+// WatcherEx is the strengthened Casbin watcher.
+type WatcherEx interface {
+    Watcher
+    // UpdateForAddPolicy is called after Enforcer.AddPolicy().
+    UpdateForAddPolicy(sec, ptype string, params ...string) error
+    // UpdateForRemovePolicy is called after Enforcer.RemovePolicy().
+    UpdateForRemovePolicy(sec, ptype string, params ...string) error
+    // UpdateForRemoveFilteredPolicy is called after Enforcer.RemoveFilteredNamedGroupingPolicy().
+    UpdateForRemoveFilteredPolicy(sec, ptype string, fieldIndex int, fieldValues ...string) error
+    // UpdateForSavePolicy is called after Enforcer.SavePolicy().
+    UpdateForSavePolicy(model model.Model) error
+    // UpdateForAddPolicies is called after Enforcer.AddPolicies().
+    UpdateForAddPolicies(sec string, ptype string, rules ...[]string) error
+    // UpdateForRemovePolicies is called after Enforcer.RemovePolicies().
+    UpdateForRemovePolicies(sec string, ptype string, rules ...[]string) error
+}
+```
+
+Casbin automatically detects whether the registered watcher implements `WatcherEx` and calls the appropriate method. You do not need to do anything special in your application code.
+
+## `UpdatableWatcher` — update-event notifications
+
+`UpdatableWatcher` adds notifications for in-place rule updates (requires the adapter to implement `UpdatableAdapter`):
+
+```go
+// UpdatableWatcher is strengthened for Casbin watchers.
+type UpdatableWatcher interface {
+    Watcher
+    // UpdateForUpdatePolicy is called after Enforcer.UpdatePolicy().
+    UpdateForUpdatePolicy(sec string, ptype string, oldRule, newRule []string) error
+    // UpdateForUpdatePolicies is called after Enforcer.UpdatePolicies().
+    UpdateForUpdatePolicies(sec string, ptype string, oldRules, newRules [][]string) error
+}
+```
+
+## Comparison of watcher interfaces
+
+| Interface | Granularity | Best for |
+|-----------|-------------|----------|
+| `Watcher` | Single opaque signal | Simple setups; full reload on any change |
+| `WatcherEx` | Per-operation signals (add, remove, save, …) | Incremental sync; reduced reload overhead |
+| `UpdatableWatcher` | Additional signals for in-place updates | Adapters that support `UpdatePolicy` |
+
+## Disabling auto-notify
+
+Auto-notification is enabled by default. You can disable it if you prefer to call `watcher.Update()` manually:
+
+```go
+e.EnableAutoNotifyWatcher(false)
+
+// Manage your own notifications
+e.AddPolicy("bob", "data2", "read")
+_ = watcher.Update() // notify when you're ready
+```
+
+## Dispatcher — distributed enforcement
+
+For deployments where policy changes must be applied atomically across all nodes, Casbin provides the `Dispatcher` interface. Unlike watchers (which trigger a reload), a dispatcher propagates the actual policy mutation to every instance so they all execute the same operation:
+
+```go
+// Dispatcher is the interface for Casbin dispatcher.
+type Dispatcher interface {
+    AddPolicies(sec string, ptype string, rules [][]string) error
+    RemovePolicies(sec string, ptype string, rules [][]string) error
+    RemoveFilteredPolicy(sec string, ptype string, fieldIndex int, fieldValues ...string) error
+    ClearPolicy() error
+    UpdatePolicy(sec string, ptype string, oldRule, newRule []string) error
+    UpdatePolicies(sec string, ptype string, oldrules, newRules [][]string) error
+    UpdateFilteredPolicies(sec string, ptype string, oldRules [][]string, newRules [][]string) error
+}
+```
+
+<Note>
+  Community watcher and dispatcher implementations are available in the Casbin
+  ecosystem for Redis, etcd, Kafka, and other messaging systems. Browse the
+  [Casbin ecosystem](https://casbin.org/docs/watchers) for the full list.
+</Note>
+
+<CardGroup cols={2}>
+  <Card title="Policy adapters" icon="database" href="/policy/adapters">
+    Choose the right adapter for your storage backend.
+  </Card>
+  <Card title="Filtered policies" icon="filter" href="/policy/filtering">
+    Load only the rules relevant to the current node or tenant.
+  </Card>
+  <Card title="Advanced enforcers" icon="shield" href="/advanced/enforcers">
+    Use SyncedEnforcer and CachedEnforcer in concurrent environments.
+  </Card>
+  <Card title="Watcher interface reference" icon="code" href="/api/watcher-interface">
+    Full API reference for all watcher interfaces.
+  </Card>
+</CardGroup>

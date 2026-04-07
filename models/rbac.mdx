@@ -1,0 +1,291 @@
+---
+title: "RBAC (Role-Based Access Control)"
+description: "Assign permissions to roles and assign roles to users, enabling scalable access control through role inheritance and domain isolation."
+---
+
+Role-Based Access Control groups permissions into named roles. Users are assigned to roles rather than granted permissions directly. When a user's responsibilities change, you update their role membership — not every individual policy row.
+
+Casbin's RBAC implementation supports multi-level role hierarchies, domain-scoped roles (multi-tenant), resource roles, and deny-override semantics.
+
+<CardGroup cols={2}>
+  <Card title="ACL" icon="list" href="/models/acl">
+    Simpler model without roles
+  </Card>
+  <Card title="ABAC" icon="tag" href="/models/abac">
+    Attribute-based conditions
+  </Card>
+  <Card title="RBAC API" icon="code-2" href="/api/rbac-api">
+    Programmatic role management
+  </Card>
+  <Card title="Role managers" icon="users" href="/advanced/role-managers">
+    Custom role storage backends
+  </Card>
+</CardGroup>
+
+---
+
+## Basic RBAC model
+
+RBAC adds a `[role_definition]` section to the model that defines the role inheritance function `g`.
+
+### Model file
+
+```ini rbac_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+```
+
+The `g = _, _` declaration creates a two-argument role function. In the matcher, `g(r.sub, p.sub)` returns `true` if the request subject either **is** `p.sub` or **inherits** a role that is `p.sub`.
+
+### Policy file
+
+```csv rbac_policy.csv
+p, alice, data1, read
+p, bob, data2, write
+p, data2_admin, data2, read
+p, data2_admin, data2, write
+g, alice, data2_admin
+```
+
+Lines starting with `p` are permission rules. Lines starting with `g` are role assignments. The last line makes `alice` a member of `data2_admin`, so she inherits all permissions granted to that role.
+
+**Effective permissions for alice:**
+
+| Resource | Action | Source |
+|---|---|---|
+| `data1` | `read` | direct `p` rule |
+| `data2` | `read` | inherited from `data2_admin` |
+| `data2` | `write` | inherited from `data2_admin` |
+
+---
+
+## Go example
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/casbin/casbin/v3"
+)
+
+func main() {
+    e, err := casbin.NewEnforcer("rbac_model.conf", "rbac_policy.csv")
+    if err != nil {
+        panic(err)
+    }
+
+    // alice has a direct policy for data1
+    ok, _ := e.Enforce("alice", "data1", "read")
+    fmt.Println(ok) // true
+
+    // alice inherits data2_admin, which allows data2 write
+    ok, _ = e.Enforce("alice", "data2", "write")
+    fmt.Println(ok) // true
+
+    // bob has no access to data1
+    ok, _ = e.Enforce("bob", "data1", "read")
+    fmt.Println(ok) // false
+
+    // Assign a new role at runtime
+    e.AddRoleForUser("charlie", "data2_admin")
+    ok, _ = e.Enforce("charlie", "data2", "read")
+    fmt.Println(ok) // true
+
+    // Remove a role assignment
+    e.DeleteRoleForUser("charlie", "data2_admin")
+    ok, _ = e.Enforce("charlie", "data2", "read")
+    fmt.Println(ok) // false
+}
+```
+
+---
+
+## Multi-level role hierarchies
+
+Role definitions support arbitrarily deep inheritance. A user can inherit from a role that itself inherits from another role.
+
+```csv
+p, superadmin, /admin, GET
+p, editor, /posts, write
+p, viewer, /posts, read
+
+g, alice, superadmin
+g, superadmin, editor
+g, editor, viewer
+```
+
+Here `alice` → `superadmin` → `editor` → `viewer`. When `g(r.sub, "viewer")` is evaluated for alice, Casbin traverses the entire chain and returns `true`.
+
+<Note>
+Role cycles are not valid and will produce undefined behaviour. Ensure your role hierarchy is a directed acyclic graph (DAG).
+</Note>
+
+---
+
+## RBAC with domains (multi-tenant)
+
+Domains isolate roles so that the same role name can mean different things in different tenants. The role function becomes three-argument: `g = _, _, _`.
+
+### Model file
+
+```ini rbac_with_domains_model.conf
+[request_definition]
+r = sub, dom, obj, act
+
+[policy_definition]
+p = sub, dom, obj, act
+
+[role_definition]
+g = _, _, _
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act
+```
+
+The third argument to `g` scopes role inheritance to a specific domain. `g(alice, admin, domain1)` is independent of `g(alice, admin, domain2)`.
+
+### Policy file
+
+```csv rbac_with_domains_policy.csv
+p, admin, domain1, data1, read
+p, admin, domain1, data1, write
+p, admin, domain2, data2, read
+p, admin, domain2, data2, write
+g, alice, admin, domain1
+g, bob, admin, domain2
+```
+
+```go
+// alice is admin in domain1 only
+ok, _ := e.Enforce("alice", "domain1", "data1", "read")
+fmt.Println(ok) // true
+
+ok, _ = e.Enforce("alice", "domain2", "data2", "read")
+fmt.Println(ok) // false — alice has no role in domain2
+```
+
+---
+
+## RBAC with resource roles
+
+Resources can also be grouped into roles, enabling policies like "editors can access all editorial resources." This requires two role definitions: `g` for user roles and `g2` for resource roles.
+
+```ini rbac_with_resource_roles_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[role_definition]
+g = _, _
+g2 = _, _
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = g(r.sub, p.sub) && g2(r.obj, p.obj) && r.act == p.act
+```
+
+```csv
+p, alice, data_group_admin, write
+g2, data1, data_group_admin
+g2, data2, data_group_admin
+```
+
+`alice` gets write access to any resource that belongs to `data_group_admin`.
+
+---
+
+## RBAC with deny override
+
+By default, any matching allow rule grants access. The deny-override model requires an explicit allow **and** no explicit deny. Deny rules take priority over allow rules.
+
+```ini rbac_with_deny_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act, eft
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+```
+
+The `p` definition now includes an `eft` field. Policy rows specify their effect explicitly:
+
+```csv
+p, alice, data1, read, allow
+p, alice, data1, write, deny
+g, alice, data_group_admin
+```
+
+If any matching policy row has `eft == deny`, the entire request is denied, regardless of how many allow rows also match.
+
+---
+
+## Priority model
+
+The priority model evaluates policies in order and stops at the first matching result. Earlier policy rows in the file have higher priority.
+
+```ini priority_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act, eft
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = priority(p.eft) || deny
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+```
+
+```csv priority_policy.csv
+p, alice, data1, read, allow
+p, data1_deny_group, data1, read, deny
+p, data1_deny_group, data1, write, deny
+p, alice, data1, write, allow
+
+g, alice, data1_deny_group
+
+p, data2_allow_group, data2, read, allow
+p, bob, data2, read, deny
+p, bob, data2, write, deny
+
+g, bob, data2_allow_group
+```
+
+Because `alice`'s direct `allow` row appears before the `deny` row from her inherited group, she retains access. For `bob`, his direct `deny` rows appear after the group's `allow`, so he is denied.
+
+<Tip>
+Use `priority(p.eft) || deny` when per-user overrides should take precedence over group-level rules. Policy row order in the CSV file or adapter determines priority.
+</Tip>

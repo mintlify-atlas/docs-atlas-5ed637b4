@@ -1,0 +1,238 @@
+---
+title: "How Casbin works"
+description: "Understand the PERM metamodel and how Casbin evaluates an access control request step by step."
+---
+
+Casbin separates the **model** (the structure of your authorization logic) from the **policy** (the actual rules). The model is a `.conf` file; the policy is typically a `.csv` file or a database table. Together they drive a deterministic enforcement pipeline.
+
+## The PERM metamodel
+
+Every Casbin model is built on four concepts called **PERM**:
+
+| Letter | Section | Purpose |
+|---|---|---|
+| P | `[policy_definition]` | Defines the shape of a policy rule |
+| E | `[policy_effect]` | Defines when a combined set of rule results grants access |
+| R | `[request_definition]` | Defines the shape of an incoming authorization request |
+| M | `[matchers]` | Expression that matches a request against policy rules |
+
+Models also optionally include a `[role_definition]` section (`g`) when using RBAC.
+
+## Anatomy of a model file
+
+The following is the basic ACL model from `examples/basic_model.conf`:
+
+```ini basic_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+```
+
+### `[request_definition]`
+
+```ini
+r = sub, obj, act
+```
+
+Declares the fields of a request. When you call `e.Enforce("alice", "data1", "read")`, Casbin binds:
+
+- `r.sub` → `"alice"`
+- `r.obj` → `"data1"`
+- `r.act` → `"read"`
+
+You can use any field names and any number of fields. For multi-tenant systems you might add a `dom` field: `r = sub, dom, obj, act`.
+
+### `[policy_definition]`
+
+```ini
+p = sub, obj, act
+```
+
+Declares the fields of a policy rule. Each line in `policy.csv` that starts with `p` is parsed according to this definition. Given the policy:
+
+```csv
+p, alice, data1, read
+```
+
+Casbin binds:
+
+- `p.sub` → `"alice"`
+- `p.obj` → `"data1"`
+- `p.act` → `"read"`
+
+You can also add an explicit effect field (`p = sub, obj, act, eft`) to support deny rules alongside allow rules.
+
+### `[policy_effect]`
+
+```ini
+e = some(where (p.eft == allow))
+```
+
+This expression aggregates the results of all matched policy rules and decides the final outcome. The built-in effect expressions are:
+
+| Expression | Meaning |
+|---|---|
+| `some(where (p.eft == allow))` | Allow if at least one matched rule has effect `allow` |
+| `!some(where (p.eft == deny))` | Allow unless at least one matched rule has effect `deny` |
+| `some(where (p.eft == allow)) && !some(where (p.eft == deny))` | Allow only if there is an allow rule and no deny rule |
+| `priority(p.eft) \|\| deny` | Use the effect of the highest-priority matched rule |
+
+### `[matchers]`
+
+```ini
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+```
+
+The matcher is a boolean expression evaluated for every policy rule in turn. Casbin uses the [govaluate](https://github.com/casbin/govaluate) expression evaluator, which supports:
+
+- Standard comparison operators: `==`, `!=`, `<`, `>`, `<=`, `>=`
+- Logical operators: `&&`, `||`, `!`
+- Built-in functions (see below)
+- The `in` operator for membership checks: `r.obj in ('data1', 'data2')`
+
+<Note>
+When using `in`, the array must contain more than one element, otherwise the evaluator will panic.
+</Note>
+
+## RBAC model
+
+For role-based access control, the model adds a `[role_definition]` section. Here is `examples/rbac_model.conf`:
+
+```ini rbac_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+```
+
+The `g = _, _` line declares a role-inheritance function `g(user, role)` that returns `true` when the user has the given role (directly or through inheritance).
+
+With this model, the policy `examples/rbac_policy.csv` can assign roles to users:
+
+```csv rbac_policy.csv
+p, alice, data1, read
+p, bob, data2, write
+p, data2_admin, data2, read
+p, data2_admin, data2, write
+g, alice, data2_admin
+```
+
+Lines starting with `g` are role-assignment rules. The last line assigns `alice` the role `data2_admin`, so `g(alice, data2_admin)` returns `true`, and alice inherits all permissions granted to `data2_admin`.
+
+## Built-in matcher functions
+
+These functions are loaded automatically via `model.LoadFunctionMap()` and are available in any matcher expression:
+
+| Function | Description |
+|---|---|
+| `keyMatch(key, pattern)` | Matches a URL path against a pattern with `*` wildcard |
+| `keyMatch2(key, pattern)` | Matches against `:param`-style patterns |
+| `keyMatch3(key, pattern)` | Matches against `{param}`-style patterns |
+| `keyMatch4(key, pattern)` | Same as `keyMatch3` but captures parameter values |
+| `keyMatch5(key, pattern)` | Extends `keyMatch4` with `?` query string support |
+| `regexMatch(key, pattern)` | Matches using a regular expression |
+| `ipMatch(ip, cidr)` | Matches an IP address against a CIDR range |
+| `globMatch(key, pattern)` | Matches using shell glob patterns |
+
+You can also register custom functions on the enforcer with `e.AddFunction(name, fn)`.
+
+## The enforcement pipeline
+
+When you call `e.Enforce(sub, obj, act)`, Casbin executes the following steps:
+
+<Steps>
+
+<Step title="Bind the request">
+The values you pass are bound to the `r` token fields defined in `[request_definition]`. For a three-argument call they become `r.sub`, `r.obj`, and `r.act`.
+</Step>
+
+<Step title="Iterate over policy rules">
+Casbin loads all policy rules of type `p` from the adapter and evaluates the `[matchers]` expression for each one. The result of each evaluation (`allow`, `deny`, or no match) is collected.
+</Step>
+
+<Step title="Apply the policy effect">
+The `[policy_effect]` expression aggregates all per-rule results into a single boolean. For the default `some(where (p.eft == allow))` expression, access is granted if at least one rule matched with effect `allow`.
+</Step>
+
+<Step title="Return the decision">
+`Enforce` returns `(bool, error)`. A `true` result means the request is permitted. Use `EnforceEx` if you also need to know which specific rule matched.
+</Step>
+
+</Steps>
+
+## Adapters
+
+Casbin reads and writes policy rules through an **adapter** interface (`persist.Adapter`). The default adapter reads from a `.csv` file. You can swap it for any database adapter:
+
+```go
+import casbin "github.com/casbin/casbin/v3"
+
+// Use any community adapter that implements persist.Adapter.
+// Example: initialize a database adapter, then pass it to NewEnforcer.
+a := myDatabaseAdapter // any persist.Adapter implementation
+e, err := casbin.NewEnforcer("model.conf", a)
+```
+
+Adapters implement `LoadPolicy` and `SavePolicy`. Read more in [Adapters](/policy/adapters).
+
+## Watchers
+
+In distributed deployments, multiple enforcer instances may run simultaneously. A **watcher** keeps them in sync: when one instance modifies a policy, it notifies the others to reload.
+
+```go
+e.SetWatcher(myWatcher)
+```
+
+Read more in [Watchers](/policy/watchers).
+
+## Role managers
+
+The `g` function in RBAC matchers is backed by a **role manager** that stores and queries user-role mappings. The default role manager is an in-memory graph. You can replace it with a custom implementation that integrates with an external identity provider.
+
+```go
+e.SetRoleManager(myRoleManager)
+e.BuildRoleLinks() // rebuild the role graph after replacing the manager
+```
+
+Read more in [Role managers](/advanced/role-managers).
+
+## Further reading
+
+<CardGroup cols={2}>
+  <Card title="Model syntax" icon="file-code" href="/models/model-syntax">
+    Complete reference for all model sections and built-in effects.
+  </Card>
+  <Card title="ACL model" icon="list-check" href="/models/acl">
+    Detailed guide to the simplest access control model.
+  </Card>
+  <Card title="RBAC model" icon="users" href="/models/rbac">
+    Role inheritance, resource roles, and domain tenants.
+  </Card>
+  <Card title="ABAC model" icon="tag" href="/models/abac">
+    Attribute-based rules using object and subject fields.
+  </Card>
+  <Card title="Adapters" icon="database" href="/policy/adapters">
+    Persist policies in files, SQL databases, and more.
+  </Card>
+  <Card title="Enforcer API" icon="code" href="/api/enforcer">
+    Full reference for all enforcer methods.
+  </Card>
+</CardGroup>

@@ -1,0 +1,592 @@
+---
+title: 'RBAC API'
+description: 'High-level helper functions for managing users, roles, and permissions in RBAC models.'
+---
+
+The RBAC API provides convenience wrappers around the [Management API](/api/management-api) for common user/role operations. It is available on `Enforcer`, `SyncedEnforcer`, and `CachedEnforcer`.
+
+<Note>
+These functions work with the standard `g` (grouping) and `p` (policy) sections. For multi-section or fully custom models, use the Management API directly.
+</Note>
+
+---
+
+## User and role management
+
+### GetRolesForUser
+
+```go
+func (e *Enforcer) GetRolesForUser(name string, domain ...string) ([]string, error)
+```
+
+Returns the **direct** roles assigned to a user. Does not include inherited (transitive) roles.
+
+<ParamField path="name" type="string">
+  The user name.
+</ParamField>
+<ParamField path="domain" type="...string">
+  Optional domain. Omit for non-domain models.
+</ParamField>
+
+```go
+roles, err := e.GetRolesForUser("alice")
+// ["role:admin"]
+
+roles, err := e.GetRolesForUser("alice", "domain1")
+```
+
+---
+
+### GetUsersForRole
+
+```go
+func (e *Enforcer) GetUsersForRole(name string, domain ...string) ([]string, error)
+```
+
+Returns the **direct** users (members) of a role.
+
+```go
+users, err := e.GetUsersForRole("role:admin")
+// ["alice"]
+```
+
+---
+
+### HasRoleForUser
+
+```go
+func (e *Enforcer) HasRoleForUser(name string, role string, domain ...string) (bool, error)
+```
+
+Reports whether a user has been directly assigned a role.
+
+```go
+has, err := e.HasRoleForUser("alice", "role:admin")
+```
+
+---
+
+### AddRoleForUser
+
+```go
+func (e *Enforcer) AddRoleForUser(user string, role string, domain ...string) (bool, error)
+```
+
+Assigns a role to a user. Returns `false` if the assignment already exists.
+
+```go
+added, err := e.AddRoleForUser("alice", "role:admin")
+added, err := e.AddRoleForUser("alice", "role:admin", "domain1")
+```
+
+---
+
+### AddRolesForUser
+
+```go
+func (e *Enforcer) AddRolesForUser(user string, roles []string, domain ...string) (bool, error)
+```
+
+Assigns multiple roles to a user at once.
+
+```go
+added, err := e.AddRolesForUser("alice", []string{"role:admin", "role:reader"})
+```
+
+---
+
+### DeleteRoleForUser
+
+```go
+func (e *Enforcer) DeleteRoleForUser(user string, role string, domain ...string) (bool, error)
+```
+
+Removes a single role assignment from a user. Returns `false` if the assignment did not exist.
+
+```go
+removed, err := e.DeleteRoleForUser("alice", "role:admin")
+```
+
+---
+
+### DeleteRolesForUser
+
+```go
+func (e *Enforcer) DeleteRolesForUser(user string, domain ...string) (bool, error)
+```
+
+Removes **all** role assignments for a user.
+
+```go
+removed, err := e.DeleteRolesForUser("alice")
+```
+
+---
+
+### DeleteUser
+
+```go
+func (e *Enforcer) DeleteUser(user string) (bool, error)
+```
+
+Removes a user from all grouping rules **and** all policy rules where the user is the subject.
+
+```go
+removed, err := e.DeleteUser("alice")
+```
+
+---
+
+### DeleteRole
+
+```go
+func (e *Enforcer) DeleteRole(role string) (bool, error)
+```
+
+Removes a role from all grouping rules (both as assigner and assignee) and from all policy rules where the role is the subject.
+
+```go
+removed, err := e.DeleteRole("role:admin")
+```
+
+---
+
+## Permission management
+
+### AddPermissionForUser
+
+```go
+func (e *Enforcer) AddPermissionForUser(user string, permission ...string) (bool, error)
+```
+
+Adds a policy rule `[user, permission...]` to the default `p` section. Returns `false` if the rule already exists.
+
+```go
+added, err := e.AddPermissionForUser("alice", "data1", "read")
+```
+
+---
+
+### AddPermissionsForUser
+
+```go
+func (e *Enforcer) AddPermissionsForUser(user string, permissions ...[]string) (bool, error)
+```
+
+Adds multiple permission rules for a user at once.
+
+```go
+added, err := e.AddPermissionsForUser("alice",
+    []string{"data1", "read"},
+    []string{"data2", "write"},
+)
+```
+
+---
+
+### DeletePermissionForUser
+
+```go
+func (e *Enforcer) DeletePermissionForUser(user string, permission ...string) (bool, error)
+```
+
+Removes a specific permission rule for a user.
+
+```go
+removed, err := e.DeletePermissionForUser("alice", "data1", "read")
+```
+
+---
+
+### DeletePermissionsForUser
+
+```go
+func (e *Enforcer) DeletePermissionsForUser(user string) (bool, error)
+```
+
+Removes **all** permission rules where the user is the subject.
+
+```go
+removed, err := e.DeletePermissionsForUser("alice")
+```
+
+---
+
+### DeletePermission
+
+```go
+func (e *Enforcer) DeletePermission(permission ...string) (bool, error)
+```
+
+Removes all policy rules where the object/action fields match `permission` (starting at field index 1).
+
+```go
+removed, err := e.DeletePermission("data1", "read")
+```
+
+---
+
+### GetPermissionsForUser
+
+```go
+func (e *Enforcer) GetPermissionsForUser(user string, domain ...string) ([][]string, error)
+```
+
+Returns all **direct** policy rules where the subject matches `user`. Does not include permissions inherited through roles.
+
+```go
+perms, err := e.GetPermissionsForUser("alice")
+// [["alice", "data1", "read"]]
+```
+
+---
+
+### HasPermissionForUser
+
+```go
+func (e *Enforcer) HasPermissionForUser(user string, permission ...string) (bool, error)
+```
+
+Reports whether an exact permission rule exists for the user.
+
+```go
+has, err := e.HasPermissionForUser("alice", "data1", "read")
+```
+
+---
+
+## Implicit queries
+
+Implicit queries traverse the role inheritance graph to return transitive results.
+
+### GetImplicitRolesForUser
+
+```go
+func (e *Enforcer) GetImplicitRolesForUser(name string, domain ...string) ([]string, error)
+```
+
+Returns all roles a user inherits, including transitive ones. Unlike `GetRolesForUser`, this walks the entire role graph.
+
+```go
+// Policy:
+// g, alice, role:admin
+// g, role:admin, role:user
+
+roles, err := e.GetImplicitRolesForUser("alice")
+// ["role:admin", "role:user"]
+```
+
+---
+
+### GetImplicitUsersForRole
+
+```go
+func (e *Enforcer) GetImplicitUsersForRole(name string, domain ...string) ([]string, error)
+```
+
+Returns all users (direct and transitive) who inherit a role.
+
+```go
+users, err := e.GetImplicitUsersForRole("role:admin")
+```
+
+---
+
+### GetImplicitPermissionsForUser
+
+```go
+func (e *Enforcer) GetImplicitPermissionsForUser(user string, domain ...string) ([][]string, error)
+```
+
+Returns all policy rules that apply to a user, including those inherited through roles.
+
+```go
+// Policy:
+// p, admin, data1, read
+// p, alice, data2, read
+// g, alice, admin
+
+perms, err := e.GetImplicitPermissionsForUser("alice")
+// [["admin", "data1", "read"], ["alice", "data2", "read"]]
+```
+
+---
+
+### GetImplicitUsersForPermission
+
+```go
+func (e *Enforcer) GetImplicitUsersForPermission(permission ...string) ([]string, error)
+```
+
+Returns all users (not roles) who effectively have a given permission, considering role inheritance. This calls `Enforce` internally for each candidate user.
+
+```go
+// Policy:
+// p, admin, data1, read
+// p, bob, data1, read
+// g, alice, admin
+
+users, err := e.GetImplicitUsersForPermission("data1", "read")
+// ["alice", "bob"]
+```
+
+<Warning>
+This function calls `Enforce` once per candidate user. It can be slow for large policy sets.
+</Warning>
+
+---
+
+### GetDomainsForUser
+
+```go
+func (e *Enforcer) GetDomainsForUser(user string) ([]string, error)
+```
+
+Returns all domains associated with a user from all role managers.
+
+```go
+domains, err := e.GetDomainsForUser("alice")
+// ["domain1", "domain2"]
+```
+
+---
+
+### GetImplicitResourcesForUser
+
+```go
+func (e *Enforcer) GetImplicitResourcesForUser(user string, domain ...string) ([][]string, error)
+```
+
+Returns all policy rules that a user can access, substituting role names with the actual user in the subject position. Useful for building resource-level permission lists.
+
+---
+
+### GetAllowedObjectConditions
+
+```go
+func (e *Enforcer) GetAllowedObjectConditions(user string, action string, prefix string) ([]string, error)
+```
+
+Returns the object conditions (with `prefix` stripped) that `user` can perform `action` on, based on implicit permissions. Returns `ErrEmptyCondition` if no conditions are found.
+
+<ParamField path="user" type="string">
+  The user or role name.
+</ParamField>
+<ParamField path="action" type="string">
+  The action to check.
+</ParamField>
+<ParamField path="prefix" type="string">
+  A prefix to strip from object values, e.g. `"r.obj."`.
+</ParamField>
+
+```go
+conditions, err := e.GetAllowedObjectConditions("alice", "read", "r.obj.")
+```
+
+---
+
+## Domain variants
+
+These functions are convenience wrappers that make the `domain` parameter explicit. They are equivalent to their counterparts above with `domain` passed as a variadic argument.
+
+### GetRolesForUserInDomain
+
+```go
+func (e *Enforcer) GetRolesForUserInDomain(name string, domain string) []string
+```
+
+Returns direct roles for a user within a domain. Note: returns `nil` (not an error) if the role manager is not initialized.
+
+```go
+roles := e.GetRolesForUserInDomain("alice", "domain1")
+```
+
+---
+
+### GetUsersForRoleInDomain
+
+```go
+func (e *Enforcer) GetUsersForRoleInDomain(name string, domain string) []string
+```
+
+Returns direct users of a role within a domain.
+
+```go
+users := e.GetUsersForRoleInDomain("role:admin", "domain1")
+```
+
+---
+
+### GetPermissionsForUserInDomain
+
+```go
+func (e *Enforcer) GetPermissionsForUserInDomain(user string, domain string) [][]string
+```
+
+Returns implicit permissions for a user within a domain. Calls `GetImplicitPermissionsForUser` internally.
+
+```go
+perms := e.GetPermissionsForUserInDomain("alice", "domain1")
+```
+
+---
+
+### AddRoleForUserInDomain
+
+```go
+func (e *Enforcer) AddRoleForUserInDomain(user string, role string, domain string) (bool, error)
+```
+
+Assigns a role to a user within a domain.
+
+```go
+added, err := e.AddRoleForUserInDomain("alice", "role:admin", "domain1")
+```
+
+---
+
+### DeleteRoleForUserInDomain
+
+```go
+func (e *Enforcer) DeleteRoleForUserInDomain(user string, role string, domain string) (bool, error)
+```
+
+Removes a role assignment from a user within a domain.
+
+---
+
+### DeleteRolesForUserInDomain
+
+```go
+func (e *Enforcer) DeleteRolesForUserInDomain(user string, domain string) (bool, error)
+```
+
+Removes all role assignments for a user within a domain.
+
+---
+
+### GetAllUsersByDomain
+
+```go
+func (e *Enforcer) GetAllUsersByDomain(domain string) ([]string, error)
+```
+
+Returns all users associated with the domain, drawn from both grouping and policy rules.
+
+---
+
+### DeleteAllUsersByDomain
+
+```go
+func (e *Enforcer) DeleteAllUsersByDomain(domain string) (bool, error)
+```
+
+Removes all grouping and policy rules associated with the domain.
+
+---
+
+### DeleteDomains
+
+```go
+func (e *Enforcer) DeleteDomains(domains ...string) (bool, error)
+```
+
+Removes all policies and role manager data for the specified domains. If no domains are provided, all domains are deleted.
+
+---
+
+### GetAllDomains
+
+```go
+func (e *Enforcer) GetAllDomains() ([]string, error)
+```
+
+Returns all domains known to the role manager.
+
+---
+
+### GetAllRolesByDomain
+
+```go
+func (e *Enforcer) GetAllRolesByDomain(domain string) ([]string, error)
+```
+
+Returns all roles that appear as role assignments within the specified domain.
+
+<Note>
+This function reads direct grouping rules only. It does not include roles inherited through a role hierarchy.
+</Note>
+
+---
+
+## Resource-based queries
+
+### GetImplicitUsersForResource
+
+```go
+func (e *Enforcer) GetImplicitUsersForResource(resource string) ([][]string, error)
+```
+
+Returns all implicit users (not roles) that have any policy rule on `resource`, expanding role subjects into their member users.
+
+```go
+// Policy:
+// p, alice, data2, read
+// p, bob, data2, write
+// p, data2_admin, data2, read
+// p, data2_admin, data2, write
+// g, alice, data2_admin
+
+users, err := e.GetImplicitUsersForResource("data2")
+// [[bob data2 write] [alice data2 read] [alice data2 write]]
+```
+
+---
+
+### GetNamedImplicitUsersForResource
+
+```go
+func (e *Enforcer) GetNamedImplicitUsersForResource(ptype string, resource string) ([][]string, error)
+```
+
+Like `GetImplicitUsersForResource` but operates on a named grouping policy type (e.g. `"g2"` for resource roles).
+
+<ParamField path="ptype" type="string">
+  The grouping policy type name, e.g. `"g"` or `"g2"`.
+</ParamField>
+<ParamField path="resource" type="string">
+  The resource identifier to look up.
+</ParamField>
+
+---
+
+### GetImplicitUsersForResourceByDomain
+
+```go
+func (e *Enforcer) GetImplicitUsersForResourceByDomain(resource string, domain string) ([][]string, error)
+```
+
+Like `GetImplicitUsersForResource` but scoped to a specific domain.
+
+```go
+users, err := e.GetImplicitUsersForResourceByDomain("data1", "domain1")
+```
+
+---
+
+### GetImplicitObjectPatternsForUser
+
+```go
+func (e *Enforcer) GetImplicitObjectPatternsForUser(user string, domain string, action string) ([]string, error)
+```
+
+Returns all object values (including wildcard patterns) that a user is allowed to perform `action` on within `domain`, considering the user's implicit roles.
+
+```go
+// Policy:
+// p, admin, chronicle/123, location/*, read
+// g, alice, admin
+
+patterns, err := e.GetImplicitObjectPatternsForUser("alice", "chronicle/123", "read")
+// ["location/*"]
+```

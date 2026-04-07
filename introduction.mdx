@@ -1,0 +1,90 @@
+---
+title: "Introduction"
+description: "Casbin is an open-source authorization library for Go that enforces access control policies across a wide range of models."
+---
+
+Casbin is a powerful, flexible authorization library for Go. It lets you define and enforce access control policies using a configuration-driven approach, without coupling authorization logic to your application code.
+
+<Note>
+Casbin handles **authorization** only — it decides whether a subject can perform an action on a resource. It does **not** handle authentication (verifying who a user is) and does **not** manage user lists or passwords.
+</Note>
+
+## What Casbin does
+
+- Enforces policies in the classic `{subject, object, action}` form, or any custom form you define
+- Stores and manages the access control model and its policy rules
+- Manages role-user and role-role mappings (role hierarchies in RBAC)
+- Supports a built-in superuser concept (e.g. `root`) that bypasses explicit permission checks
+- Provides built-in match functions such as `keyMatch`, `regexMatch`, and `ipMatch` for flexible rule matching
+
+## What Casbin does NOT do
+
+| Concern | Handled by Casbin? | Notes |
+|---|---|---|
+| Authorization (allow/deny) | Yes | Core purpose |
+| Policy storage | Yes | Via adapters (file, DB, etc.) |
+| Role management | Yes | User-role mappings stored in policy |
+| Authentication | No | Verify identity before calling Casbin |
+| User/password management | No | Manage users in your own system |
+| Session management | No | Out of scope |
+
+<Warning>
+Do not pass unverified user input directly to `Enforce()`. Always authenticate the user first, then pass the verified subject identifier to Casbin.
+</Warning>
+
+## Supported access control models
+
+Casbin abstracts authorization into a CONF-based metamodel called **PERM** (Policy, Effect, Request, Matchers). By changing the model configuration, you can switch between authorization strategies without rewriting application code.
+
+| Model | Description |
+|---|---|
+| ACL | Simple allow/deny per subject–object–action triple |
+| ACL with superuser | ACL plus a root user that bypasses all checks |
+| ACL without users | For systems with no login — resources are addressed directly |
+| RBAC | Role-based access control with role inheritance |
+| RBAC with resource roles | Both users and resources can carry roles |
+| RBAC with domains/tenants | Different role sets per domain or tenant |
+| ABAC | Attribute-based access control using object/subject attributes |
+| RESTful | Path patterns (`/res/*`) and HTTP method matching |
+| Deny-override | Allow and deny rules coexist; deny takes precedence |
+| Priority | Rules are evaluated in priority order, like a firewall |
+
+## Multi-language support
+
+The Casbin ecosystem provides production-ready ports across many languages:
+
+| Language | Library |
+|---|---|
+| Go | [casbin](https://github.com/casbin/casbin) |
+| Java | [jCasbin](https://github.com/casbin/jcasbin) |
+| Node.js | [node-casbin](https://github.com/casbin/node-casbin) |
+| Python | [PyCasbin](https://github.com/casbin/pycasbin) |
+| .NET | [Casbin.NET](https://github.com/casbin-net/Casbin.NET) |
+| C++ | [Casbin-CPP](https://github.com/casbin/casbin-cpp) |
+| Rust | [Casbin-RS](https://github.com/casbin/casbin-rs) |
+| PHP | [PHP-Casbin](https://github.com/php-casbin/php-casbin) |
+
+All ports share the same model and policy file format, so knowledge transfers across languages.
+
+## Explore further
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Casbin and enforce your first policy in minutes.
+  </Card>
+  <Card title="How Casbin works" icon="gear" href="/how-it-works">
+    Understand the PERM metamodel and the enforcement pipeline.
+  </Card>
+  <Card title="ACL model" icon="list-check" href="/models/acl">
+    Start with the simplest access control model.
+  </Card>
+  <Card title="RBAC model" icon="users" href="/models/rbac">
+    Assign permissions through roles with inheritance.
+  </Card>
+  <Card title="ABAC model" icon="tag" href="/models/abac">
+    Write attribute-based rules using object and subject properties.
+  </Card>
+  <Card title="Enforcer API" icon="code" href="/api/enforcer">
+    Browse the full enforcer API reference.
+  </Card>
+</CardGroup>

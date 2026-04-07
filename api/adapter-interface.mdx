@@ -1,0 +1,259 @@
+---
+title: 'Adapter interface'
+description: 'Reference for implementing and using Casbin storage adapters — including the base Adapter, BatchAdapter, UpdatableAdapter, and FilteredAdapter interfaces.'
+---
+
+An adapter is responsible for loading and saving policy rules to and from a backing store (file, database, cache, etc.). Casbin calls the adapter automatically when `LoadPolicy`, `SavePolicy`, or auto-save mutations occur.
+
+See [Policy adapters](/policy/adapters) for an overview of available community adapters.
+
+---
+
+## Core interfaces
+
+### Adapter
+
+```go
+type Adapter interface {
+    // LoadPolicy loads all policy rules from the storage.
+    LoadPolicy(model model.Model) error
+    // SavePolicy saves all policy rules to the storage.
+    SavePolicy(model model.Model) error
+
+    // AddPolicy adds a policy rule to the storage.
+    // This is part of the Auto-Save feature.
+    AddPolicy(sec string, ptype string, rule []string) error
+    // RemovePolicy removes a policy rule from the storage.
+    // This is part of the Auto-Save feature.
+    RemovePolicy(sec string, ptype string, rule []string) error
+    // RemoveFilteredPolicy removes policy rules that match the filter from the storage.
+    // This is part of the Auto-Save feature.
+    RemoveFilteredPolicy(sec string, ptype string, fieldIndex int, fieldValues ...string) error
+}
+```
+
+`LoadPolicy` and `SavePolicy` operate on the complete policy. `AddPolicy`, `RemovePolicy`, and `RemoveFilteredPolicy` are called for individual mutations when `autoSave` is enabled.
+
+<Tip>
+Use `persist.LoadPolicyLine(line string, m model.Model) error` and `persist.LoadPolicyArray(rule []string, m model.Model) error` to parse raw CSV lines or string slices into a model inside `LoadPolicy`.
+</Tip>
+
+---
+
+### BatchAdapter
+
+```go
+type BatchAdapter interface {
+    Adapter
+    // AddPolicies adds policy rules to the storage.
+    AddPolicies(sec string, ptype string, rules [][]string) error
+    // RemovePolicies removes policy rules from the storage.
+    RemovePolicies(sec string, ptype string, rules [][]string) error
+}
+```
+
+Implement `BatchAdapter` in addition to `Adapter` to support `AddPolicies` / `RemovePolicies` efficiently. Casbin will detect this interface at runtime and use it for batch operations instead of looping over `AddPolicy`.
+
+---
+
+### UpdatableAdapter
+
+```go
+type UpdatableAdapter interface {
+    Adapter
+    // UpdatePolicy updates a policy rule from storage.
+    UpdatePolicy(sec string, ptype string, oldRule, newRule []string) error
+    // UpdatePolicies updates multiple policy rules.
+    UpdatePolicies(sec string, ptype string, oldRules, newRules [][]string) error
+    // UpdateFilteredPolicies deletes old rules matching the filter and adds new rules.
+    UpdateFilteredPolicies(sec string, ptype string, newRules [][]string, fieldIndex int, fieldValues ...string) ([][]string, error)
+}
+```
+
+Implement `UpdatableAdapter` to support `UpdatePolicy`, `UpdatePolicies`, and `UpdateFilteredPolicies`. The returned `[][]string` from `UpdateFilteredPolicies` contains the rules that were deleted.
+
+---
+
+### FilteredAdapter
+
+```go
+type FilteredAdapter interface {
+    Adapter
+    // LoadFilteredPolicy loads only policy rules that match the filter.
+    LoadFilteredPolicy(model model.Model, filter interface{}) error
+    // IsFiltered returns true if the loaded policy has been filtered.
+    IsFiltered() bool
+}
+```
+
+Implement `FilteredAdapter` to support `LoadFilteredPolicy` and `LoadIncrementalFilteredPolicy`. The shape of `filter` is adapter-specific.
+
+<Note>
+`IsFiltered` must return `true` after a filtered load and `false` after a full load. Casbin uses this to prevent `SavePolicy` from overwriting a complete policy with a partial one.
+</Note>
+
+---
+
+## Built-in adapters
+
+### FileAdapter
+
+`fileadapter.NewAdapter` creates an adapter that reads from and writes to a CSV policy file.
+
+```go
+import fileadapter "github.com/casbin/casbin/v3/persist/file-adapter"
+
+a := fileadapter.NewAdapter("policy.csv")
+e, err := casbin.NewEnforcer("model.conf", a)
+```
+
+<Warning>
+`FileAdapter` does not support `AddPolicy`, `RemovePolicy`, or `RemoveFilteredPolicy` (they return `"not implemented"`). It is intended for development and testing. Use a database adapter in production.
+</Warning>
+
+A policy CSV file uses comma-separated values with the section type as the first field:
+
+```text
+p, alice, data1, read
+p, bob, data2, write
+g, alice, role:admin
+```
+
+### StringAdapter
+
+`stringadapter.NewAdapter` loads policy from a multi-line string. Useful for testing or embedding policies in code.
+
+```go
+import stringadapter "github.com/casbin/casbin/v3/persist/string-adapter"
+
+line := `
+p, alice, data1, read
+p, bob, data2, write
+g, alice, role:admin
+`
+a := stringadapter.NewAdapter(line)
+e, err := casbin.NewEnforcer("model.conf", a)
+```
+
+---
+
+## Implementing a custom adapter
+
+Below is a complete skeleton for a database-backed adapter. Adapt the storage calls to your backing store.
+
+```go
+package myadapter
+
+import (
+    "github.com/casbin/casbin/v3/model"
+    "github.com/casbin/casbin/v3/persist"
+)
+
+// Adapter implements persist.Adapter backed by a fictional DB.
+type Adapter struct {
+    db *MyDB
+}
+
+func NewAdapter(db *MyDB) *Adapter {
+    return &Adapter{db: db}
+}
+
+// LoadPolicy loads all policy rules from storage.
+func (a *Adapter) LoadPolicy(m model.Model) error {
+    rows, err := a.db.QueryAll()
+    if err != nil {
+        return err
+    }
+    for _, row := range rows {
+        // row is a []string like ["p", "alice", "data1", "read"]
+        if err := persist.LoadPolicyArray(row, m); err != nil {
+            return err
+        }
+    }
+    return nil
+}
+
+// SavePolicy saves all policy rules to storage.
+func (a *Adapter) SavePolicy(m model.Model) error {
+    if err := a.db.DeleteAll(); err != nil {
+        return err
+    }
+    for ptype, ast := range m["p"] {
+        for _, rule := range ast.Policy {
+            if err := a.db.Insert(append([]string{ptype}, rule...)); err != nil {
+                return err
+            }
+        }
+    }
+    for ptype, ast := range m["g"] {
+        for _, rule := range ast.Policy {
+            if err := a.db.Insert(append([]string{ptype}, rule...)); err != nil {
+                return err
+            }
+        }
+    }
+    return nil
+}
+
+// AddPolicy adds a single policy rule (auto-save).
+func (a *Adapter) AddPolicy(sec string, ptype string, rule []string) error {
+    return a.db.Insert(append([]string{ptype}, rule...))
+}
+
+// RemovePolicy removes a single policy rule (auto-save).
+func (a *Adapter) RemovePolicy(sec string, ptype string, rule []string) error {
+    return a.db.Delete(append([]string{ptype}, rule...))
+}
+
+// RemoveFilteredPolicy removes rules matching a field filter (auto-save).
+func (a *Adapter) RemoveFilteredPolicy(sec string, ptype string, fieldIndex int, fieldValues ...string) error {
+    return a.db.DeleteFiltered(ptype, fieldIndex, fieldValues)
+}
+```
+
+### Registering with the enforcer
+
+```go
+a := myadapter.NewAdapter(db)
+e, err := casbin.NewEnforcer("model.conf", a)
+```
+
+Or replace an existing adapter after construction:
+
+```go
+e.SetAdapter(a)
+err := e.LoadPolicy()
+```
+
+### Extending with batch and update support
+
+```go
+// Implement BatchAdapter
+func (a *Adapter) AddPolicies(sec string, ptype string, rules [][]string) error {
+    return a.db.InsertBatch(ptype, rules)
+}
+
+func (a *Adapter) RemovePolicies(sec string, ptype string, rules [][]string) error {
+    return a.db.DeleteBatch(ptype, rules)
+}
+
+// Implement UpdatableAdapter
+func (a *Adapter) UpdatePolicy(sec string, ptype string, oldRule, newRule []string) error {
+    return a.db.Update(ptype, oldRule, newRule)
+}
+
+func (a *Adapter) UpdatePolicies(sec string, ptype string, oldRules, newRules [][]string) error {
+    return a.db.UpdateBatch(ptype, oldRules, newRules)
+}
+
+func (a *Adapter) UpdateFilteredPolicies(
+    sec string, ptype string,
+    newRules [][]string,
+    fieldIndex int, fieldValues ...string,
+) ([][]string, error) {
+    deleted, err := a.db.UpdateFiltered(ptype, newRules, fieldIndex, fieldValues)
+    return deleted, err
+}
+```
+
+Casbin automatically detects whether the adapter implements `BatchAdapter` or `UpdatableAdapter` via interface assertions at call time — no registration step is required.

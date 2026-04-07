@@ -1,0 +1,189 @@
+---
+title: "Web framework middleware"
+description: "Integrate Casbin into HTTP applications and Go web frameworks to protect routes with policy-based access control."
+---
+
+Casbin is framework-agnostic: it evaluates a request and returns a boolean. Middleware is the layer that extracts the relevant values from an HTTP request — the user identity, the requested path, and the HTTP method — and passes them to `Enforce`.
+
+## General pattern
+
+Every Casbin HTTP middleware follows the same three steps:
+
+<Steps>
+  <Step title="Create an enforcer">
+    Load your model and policy once at startup. The enforcer is safe to share across goroutines when using `SyncedEnforcer`.
+  </Step>
+  <Step title="Extract subject, object, and action">
+    Read the authenticated user from a session, JWT claim, or request header. Use `r.URL.Path` as the object and `r.Method` as the action.
+  </Step>
+  <Step title="Call Enforce and reject on false">
+    If `Enforce` returns `false`, respond with HTTP 403. Otherwise, call the next handler.
+  </Step>
+</Steps>
+
+## RESTful model configuration
+
+The standard model for HTTP path-based access control uses `keyMatch2` to support path parameters like `/users/:id`:
+
+```ini
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == p.sub && keyMatch2(r.obj, p.obj) && regexMatch(r.act, p.act)
+```
+
+A matching policy file:
+
+```csv
+p, alice, /users/*, GET
+p, alice, /users/*, POST
+p, bob,   /reports/*, GET
+p, admin, /*, (GET)|(POST)|(PUT)|(DELETE)
+```
+
+With `keyMatch2`, the pattern `/users/*` matches `/users/42`, `/users/alice`, and so on. `regexMatch` on the action lets you express multiple HTTP methods as a single rule.
+
+## net/http middleware example
+
+The following is a self-contained middleware for the standard library `net/http`. It reads the user from a custom `X-User` header; in production you would replace this with a proper authentication mechanism.
+
+```go
+package main
+
+import (
+    "fmt"
+    "net/http"
+
+    "github.com/casbin/casbin/v3"
+)
+
+// casbinMiddleware returns an http.Handler that enforces access control.
+func casbinMiddleware(e *casbin.SyncedEnforcer, next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        // 1. Extract subject from the request.
+        user := r.Header.Get("X-User")
+        if user == "" {
+            http.Error(w, "unauthorized", http.StatusUnauthorized)
+            return
+        }
+
+        // 2. Extract object (path) and action (method).
+        obj := r.URL.Path
+        act := r.Method
+
+        // 3. Evaluate the policy.
+        allowed, err := e.Enforce(user, obj, act)
+        if err != nil {
+            http.Error(w, "internal server error", http.StatusInternalServerError)
+            return
+        }
+        if !allowed {
+            http.Error(w, "forbidden", http.StatusForbidden)
+            return
+        }
+
+        next.ServeHTTP(w, r)
+    })
+}
+
+func main() {
+    e, err := casbin.NewSyncedEnforcer("model.conf", "policy.csv")
+    if err != nil {
+        panic(err)
+    }
+
+    mux := http.NewServeMux()
+    mux.HandleFunc("/users/", func(w http.ResponseWriter, r *http.Request) {
+        fmt.Fprintln(w, "users endpoint")
+    })
+    mux.HandleFunc("/reports/", func(w http.ResponseWriter, r *http.Request) {
+        fmt.Fprintln(w, "reports endpoint")
+    })
+
+    // Wrap the mux with the Casbin middleware.
+    http.ListenAndServe(":8080", casbinMiddleware(e, mux))
+}
+```
+
+<Tip>
+Use `SyncedEnforcer` rather than `Enforcer` in HTTP servers. `SyncedEnforcer` uses a read/write mutex so concurrent requests do not race on policy reads.
+</Tip>
+
+## Framework integrations
+
+The Casbin community maintains ready-made middleware packages for popular Go web frameworks. These handle the boilerplate of extracting the user identity and forwarding the result to the Casbin enforcer.
+
+<Note>
+Integration packages are maintained separately from the core Casbin library. Browse the full list of community middleware at [github.com/casbin](https://github.com/casbin). Search for your framework name (e.g., `gin`, `echo`, `fiber`, `beego`, `chi`) to find the corresponding adapter.
+</Note>
+
+Frameworks with known community middleware include:
+
+- **Gin** — github.com/casbin organization
+- **Echo** — github.com/casbin organization
+- **Fiber** — github.com/casbin organization
+- **Beego** — github.com/casbin organization
+- **Chi** — github.com/casbin organization
+
+Each package exposes a middleware constructor that takes a Casbin enforcer and returns the framework's native middleware type.
+
+## Extracting the subject
+
+The correct extraction strategy depends on your authentication layer:
+
+<AccordionGroup>
+  <Accordion title="JWT claims">
+    Parse the `Authorization: Bearer <token>` header, verify the signature, and read the `sub` claim. Pass this value as the first argument to `Enforce`.
+  </Accordion>
+  <Accordion title="Session cookie">
+    Look up the session in your session store using the cookie value. Read the stored user identity and pass it to `Enforce`.
+  </Accordion>
+  <Accordion title="mTLS client certificate">
+    Read `r.TLS.PeerCertificates[0].Subject.CommonName` as the subject when your server requires client certificates.
+  </Accordion>
+  <Accordion title="API key header">
+    Map the API key to a subject identifier in your authentication layer before calling `Enforce`. Never pass raw API keys as the Casbin subject unless your policy is keyed on API keys.
+  </Accordion>
+</AccordionGroup>
+
+## ABAC in middleware
+
+If your model uses ABAC attributes instead of string role names, pass a struct as the subject:
+
+```go
+type RequestUser struct {
+    Name       string
+    Department string
+    IsAdmin    bool
+}
+
+// In the middleware:
+u := RequestUser{Name: "alice", Department: "engineering", IsAdmin: false}
+allowed, _ := e.Enforce(u, r.URL.Path, r.Method)
+```
+
+Your model matcher can then reference `r.sub.Department` or `r.sub.IsAdmin` directly.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="RBAC model" icon="users" href="/models/rbac">
+    Understand role-based models for grouping users.
+  </Card>
+  <Card title="ABAC model" icon="tag" href="/models/abac">
+    Attribute-based access control for fine-grained policies.
+  </Card>
+  <Card title="Enforcer variants" icon="server" href="/advanced/enforcers">
+    SyncedEnforcer and other concurrency-safe options for servers.
+  </Card>
+  <Card title="Model syntax" icon="file-code" href="/models/model-syntax">
+    Full reference for writing model configuration files.
+  </Card>
+</CardGroup>

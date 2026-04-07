@@ -1,0 +1,203 @@
+---
+title: "Policy files"
+description: "Learn the CSV policy file format, how to load and save policy files, and how each line maps to your model definition."
+---
+
+Casbin stores authorization rules in **policy files** — plain CSV text files where each line represents a single rule. The file adapter reads these rules at startup and maps them directly to the sections defined in your model configuration.
+
+## File format
+
+A policy file uses comma-separated values. The first field on each line is a **prefix** that identifies which section of the model the rule belongs to.
+
+```csv policy.csv
+# Lines starting with # are comments and are ignored
+
+# Policy rules — match the [policy_definition] section (p = sub, obj, act)
+p, alice, data1, read
+p, bob,   data2, write
+
+# Role grouping rules — match the [role_definition] section (g = _, _)
+g, alice, data2_admin
+```
+
+<Note>
+  Whitespace around field values is trimmed automatically. You can align columns
+  for readability without affecting parsing.
+</Note>
+
+### The `p` prefix — policy rules
+
+Lines prefixed with `p` define individual permission grants. Each field after the prefix corresponds to a token in your model's `[policy_definition]` section, in order.
+
+Given this model definition:
+
+```ini model.conf
+[policy_definition]
+p = sub, obj, act
+```
+
+The following policy file grants three rules:
+
+```csv policy.csv
+p, alice, data1, read
+p, bob,   data2, write
+p, carol, data1, read
+```
+
+| Field | Value | Maps to |
+|-------|-------|---------|
+| `sub` | `alice` | `p.sub` |
+| `obj` | `data1` | `p.obj` |
+| `act` | `read`  | `p.act` |
+
+### The `g` prefix — role grouping rules
+
+Lines prefixed with `g` define role inheritance relationships. They map to the `[role_definition]` section of the model.
+
+```ini model.conf
+[role_definition]
+g = _, _
+```
+
+```csv policy.csv
+# alice inherits permissions from data2_admin
+g, alice, data2_admin
+```
+
+For **domain-scoped RBAC**, the role definition includes a third token for the domain:
+
+```ini model.conf
+[role_definition]
+g = _, _, _
+```
+
+```csv rbac_with_domains_policy.csv
+p, admin, domain1, data1, read
+p, admin, domain1, data1, write
+p, admin, domain2, data2, read
+p, admin, domain2, data2, write
+
+g, alice, admin, domain1
+g, bob,   admin, domain2
+```
+
+Here `alice` has the `admin` role in `domain1`, and `bob` has `admin` in `domain2`.
+
+### Additional role hierarchies (`g2`, `g3`, …)
+
+If your model defines multiple role hierarchies you can use `g2`, `g3`, and so on as line prefixes to address each one independently:
+
+```ini model.conf
+[role_definition]
+g  = _, _
+g2 = _, _
+```
+
+```csv policy.csv
+g,  alice, book_admin
+g2, alice, book_group
+```
+
+### Comments
+
+Any line whose first non-whitespace character is `#` is treated as a comment and is skipped entirely. Inline comments (after a value on the same line) are **not** supported.
+
+```csv policy.csv
+# This entire line is a comment
+p, alice, data1, read   # This is NOT a comment — the # becomes part of the last field
+```
+
+## Full example
+
+The following file combines all three rule types for an RBAC-with-domains setup:
+
+```csv rbac_with_domains_policy.csv
+# Domain-scoped admin policies
+p, admin, domain1, data1, read
+p, admin, domain1, data1, write
+p, admin, domain2, data2, read
+p, admin, domain2, data2, write
+
+# Role assignments
+g, alice, admin, domain1
+g, bob,   admin, domain2
+```
+
+## Loading a policy file
+
+Pass the path to `NewEnforcer` as the second argument. Casbin automatically creates a file adapter and calls `LoadPolicy` during initialization:
+
+```go main.go
+package main
+
+import (
+    "fmt"
+    "github.com/casbin/casbin/v3"
+)
+
+func main() {
+    e, err := casbin.NewEnforcer("model.conf", "policy.csv")
+    if err != nil {
+        panic(err)
+    }
+
+    ok, _ := e.Enforce("alice", "data1", "read")
+    fmt.Println(ok) // true
+}
+```
+
+You can also reload the policy at any time without restarting your application:
+
+```go
+// Reload all rules from the underlying storage
+if err := e.LoadPolicy(); err != nil {
+    log.Fatal(err)
+}
+```
+
+## Saving policy back to file
+
+After modifying rules via the [Management API](/api/management-api), write the current in-memory state back to the file with `SavePolicy`:
+
+```go
+e.AddPolicy("carol", "data1", "write")
+
+// Persist the updated policy to disk
+if err := e.SavePolicy(); err != nil {
+    log.Fatal(err)
+}
+```
+
+<Warning>
+  `SavePolicy` rewrites the entire file. It does **not** append — any manual
+  edits or comments in the original file will be lost. For persistent storage
+  with incremental updates consider using a [database adapter](/policy/adapters).
+</Warning>
+
+## How lines map to the model
+
+Each line in the policy file maps to a section in the model configuration via its prefix:
+
+| Prefix | Model section | Purpose |
+|--------|---------------|---------|
+| `p` | `[policy_definition]` | Permission rules |
+| `g` | `[role_definition]` (first hierarchy) | Role assignments |
+| `g2` | `[role_definition]` (second hierarchy) | Secondary role assignments |
+| `gN` | `[role_definition]` (Nth hierarchy) | Arbitrary role hierarchies |
+
+The runtime parser (see `persist.LoadPolicyLine`) reads the first token as both the section key (`p` → section `p`) and the policy type name used to look up the definition in the model.
+
+<CardGroup cols={2}>
+  <Card title="Policy adapters" icon="database" href="/policy/adapters">
+    Store policies in a database instead of a file.
+  </Card>
+  <Card title="Model syntax" icon="file-code" href="/models/model-syntax">
+    Reference for writing model configuration files.
+  </Card>
+  <Card title="Filtered policies" icon="filter" href="/policy/filtering">
+    Load only the rules you need with filtered adapters.
+  </Card>
+  <Card title="Management API" icon="code" href="/api/management-api">
+    Add, remove, and query rules programmatically.
+  </Card>
+</CardGroup>

@@ -1,0 +1,235 @@
+---
+title: "Role managers"
+description: "Configure and extend Casbin's role manager to customize how role inheritance and hierarchy are resolved."
+---
+
+A role manager is the component responsible for resolving role inheritance in RBAC models. When Casbin evaluates whether a user has a role, it delegates that lookup to the active role manager rather than traversing the policy table directly. This makes role resolution pluggable: you can swap in a custom implementation, add pattern matching, or attach conditions to role links.
+
+## The RoleManager interface
+
+Every role manager must satisfy the `RoleManager` interface defined in `rbac/role_manager.go`:
+
+```go
+type RoleManager interface {
+    Clear() error
+    AddLink(name1 string, name2 string, domain ...string) error
+    DeleteLink(name1 string, name2 string, domain ...string) error
+    HasLink(name1 string, name2 string, domain ...string) (bool, error)
+    GetRoles(name string, domain ...string) ([]string, error)
+    GetUsers(name string, domain ...string) ([]string, error)
+    GetImplicitRoles(name string, domain ...string) ([]string, error)
+    GetImplicitUsers(name string, domain ...string) ([]string, error)
+    GetDomains(name string) ([]string, error)
+    GetAllDomains() ([]string, error)
+    PrintRoles() error
+    Match(str string, pattern string) bool
+    AddMatchingFunc(name string, fn MatchingFunc)
+    AddDomainMatchingFunc(name string, fn MatchingFunc)
+    DeleteDomain(domain string) error
+    // BuildRelationship is deprecated and no longer required.
+    BuildRelationship(name1 string, name2 string, domain ...string) error
+}
+```
+
+For conditional role managers (roles that are valid only when a predicate holds), implement the `ConditionalRoleManager` extension:
+
+```go
+type ConditionalRoleManager interface {
+    RoleManager
+
+    AddLinkConditionFunc(userName, roleName string, fn LinkConditionFunc)
+    SetLinkConditionFuncParams(userName, roleName string, params ...string)
+    AddDomainLinkConditionFunc(user string, role string, domain string, fn LinkConditionFunc)
+    SetDomainLinkConditionFuncParams(user string, role string, domain string, params ...string)
+}
+```
+
+## The default role manager
+
+Casbin ships with `RoleManagerImpl` — a thread-safe, in-memory implementation backed by `sync.Map`. It supports:
+
+- Unlimited role hierarchy with configurable depth
+- Pattern-based role matching via `MatchingFunc`
+- Domain-scoped role separation via `DomainManager`
+
+### Configuring hierarchy depth
+
+`NewRoleManagerImpl` takes `maxHierarchyLevel` as its only parameter. This limits how many inheritance hops `HasLink` and `GetImplicitRoles` will traverse.
+
+```go
+import (
+    defaultrolemanager "github.com/casbin/casbin/v3/rbac/default-role-manager"
+)
+
+// Allow up to 5 levels of role inheritance.
+rm := defaultrolemanager.NewRoleManagerImpl(5)
+```
+
+<Warning>
+Setting `maxHierarchyLevel` too high in deep hierarchies increases CPU usage during `HasLink` calls. Start with a value that matches your actual hierarchy depth.
+</Warning>
+
+For multi-domain setups, use `NewDomainManager` instead:
+
+```go
+dm := defaultrolemanager.NewDomainManager(5)
+```
+
+`DomainManager` maintains a separate `RoleManagerImpl` per domain, so role inheritance never leaks across domain boundaries.
+
+## Attaching a role manager to an enforcer
+
+### Default role manager (g policy)
+
+```go
+e, _ := casbin.NewEnforcer("model.conf", "policy.csv")
+
+rm := defaultrolemanager.NewRoleManagerImpl(10)
+e.SetRoleManager(rm)
+
+// Rebuild role links after swapping the role manager.
+_ = e.BuildRoleLinks()
+```
+
+### Named role managers (g2, g3, …)
+
+RBAC models can define multiple grouping policies (`g`, `g2`, `g3`). Each has its own role manager:
+
+```go
+rm2 := defaultrolemanager.NewRoleManagerImpl(5)
+e.SetNamedRoleManager("g2", rm2)
+_ = e.BuildRoleLinks()
+```
+
+## Adding matching functions
+
+A matching function lets a role name act as a pattern, so users whose identifiers match a pattern automatically inherit the associated role without explicit `g` rules.
+
+### Role name matching
+
+```go
+import "github.com/casbin/casbin/v3/util"
+
+// Users matching "data*_admin" automatically inherit the matched role.
+e.AddNamedMatchingFunc("g", "KeyMatch2", util.KeyMatch2)
+```
+
+Internally this calls `RoleManager.AddMatchingFunc` on the manager bound to the `g` grouping policy. When `AddMatchingFunc` is called, the role manager rebuilds its internal match cache automatically.
+
+### Domain name matching
+
+```go
+// Domains matching a glob pattern share role assignments.
+e.AddNamedDomainMatchingFunc("g", "KeyMatch", util.KeyMatch)
+```
+
+This delegates to `RoleManager.AddDomainMatchingFunc`.
+
+### Pattern-based roles example
+
+Given a keymatch RBAC model:
+
+```ini
+[request_definition]
+r = sub, dom, obj, act
+
+[policy_definition]
+p = sub, dom, obj, act
+
+[role_definition]
+g = _, _, _
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && r.obj == p.obj && r.act == p.act
+```
+
+And a policy that assigns wildcarded roles:
+
+```csv
+p, admin, domain1, data1, read
+g, alice, admin, domain1
+```
+
+Add pattern matching so that `domain*` acts as a domain wildcard:
+
+```go
+e, _ := casbin.NewEnforcer("model.conf", "policy.csv")
+e.AddNamedDomainMatchingFunc("g", "KeyMatch", util.KeyMatch)
+_ = e.BuildRoleLinks()
+
+// alice in domain1 matches the wildcard and inherits admin.
+ok, _ := e.Enforce("alice", "domain1", "data1", "read") // true
+```
+
+## Conditional role managers
+
+A `ConditionalRoleManager` attaches an arbitrary predicate to a role link. The link is only active when the predicate returns `true`. A common use case is time-bounded roles.
+
+```go
+import (
+    defaultrolemanager "github.com/casbin/casbin/v3/rbac/default-role-manager"
+    "time"
+)
+
+crm := defaultrolemanager.NewConditionalRoleManager(10)
+
+// timeRangeFunc is a LinkConditionFunc: func(args ...string) (bool, error)
+timeRangeFunc := func(args ...string) (bool, error) {
+    if len(args) != 2 {
+        return false, nil
+    }
+    start, _ := time.Parse(time.RFC3339, args[0])
+    end, _ := time.Parse(time.RFC3339, args[1])
+    now := time.Now()
+    return now.After(start) && now.Before(end), nil
+}
+
+// alice -> editor link is only active during the specified window.
+_ = crm.AddLink("alice", "editor")
+crm.AddLinkConditionFunc("alice", "editor", timeRangeFunc)
+crm.SetLinkConditionFuncParams("alice", "editor",
+    "2024-01-01T00:00:00Z",
+    "2024-12-31T23:59:59Z",
+)
+```
+
+## Context-aware role managers
+
+If you need request-scoped cancellation or deadline propagation inside role resolution, implement `ContextRoleManager`:
+
+```go
+type ContextRoleManager interface {
+    RoleManager
+
+    ClearCtx(ctx context.Context) error
+    AddLinkCtx(ctx context.Context, name1, name2 string, domain ...string) error
+    DeleteLinkCtx(ctx context.Context, name1, name2 string, domain ...string) error
+    HasLinkCtx(ctx context.Context, name1, name2 string, domain ...string) (bool, error)
+    GetRolesCtx(ctx context.Context, name string, domain ...string) ([]string, error)
+    GetUsersCtx(ctx context.Context, name string, domain ...string) ([]string, error)
+    GetDomainsCtx(ctx context.Context, name string) ([]string, error)
+    GetAllDomainsCtx(ctx context.Context) ([]string, error)
+}
+```
+
+This is useful when role data comes from an external system (database, service mesh) and you want timeouts to propagate correctly.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="RBAC model" icon="users" href="/models/rbac">
+    Understand how role definitions work in the model configuration.
+  </Card>
+  <Card title="RBAC API" icon="code" href="/api/rbac-api">
+    Programmatic API for querying and modifying role assignments.
+  </Card>
+  <Card title="Role manager interface" icon="plug" href="/api/role-manager-interface">
+    Full interface reference for implementing custom role managers.
+  </Card>
+  <Card title="Enforcer variants" icon="server" href="/advanced/enforcers">
+    Choose the right enforcer type for your concurrency requirements.
+  </Card>
+</CardGroup>

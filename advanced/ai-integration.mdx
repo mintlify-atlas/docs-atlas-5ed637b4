@@ -1,0 +1,215 @@
+---
+title: "AI integration"
+description: "Use an OpenAI-compatible language model to generate natural language explanations of Casbin enforcement decisions."
+---
+
+Casbin includes a built-in AI integration that lets you ask a language model to explain why a specific request was allowed or denied. This is useful during policy development, debugging, and auditing — rather than tracing through matcher logic manually, you get a human-readable explanation that references the matched rules and the active model.
+
+## How it works
+
+When you call `Explain`, Casbin:
+
+1. Runs `EnforceEx` to get both the boolean result and the matched policy rules.
+2. Builds a prompt that includes the subject, object, action, enforcement result, matched rules, matcher expression, effect expression, and all active policies.
+3. Sends the prompt to the configured OpenAI-compatible endpoint.
+4. Returns the model's response as a string.
+
+The AI never modifies policy — it only reads the current state of the enforcer.
+
+## Configuration
+
+### AIConfig struct
+
+```go
+type AIConfig struct {
+    // Endpoint is the full URL of the chat completions endpoint.
+    // Example: "https://api.openai.com/v1/chat/completions"
+    Endpoint string
+
+    // APIKey is the Bearer token sent in the Authorization header.
+    APIKey string
+
+    // Model is the model identifier to request.
+    // Example: "gpt-4o", "gpt-3.5-turbo"
+    Model string
+
+    // Timeout for each API request. Defaults to 30 seconds when zero.
+    Timeout time.Duration
+}
+```
+
+### SetAIConfig
+
+Call `SetAIConfig` once after creating the enforcer:
+
+```go
+import (
+    "time"
+    "github.com/casbin/casbin/v3"
+)
+
+e, err := casbin.NewEnforcer("model.conf", "policy.csv")
+if err != nil {
+    log.Fatal(err)
+}
+
+e.SetAIConfig(casbin.AIConfig{
+    Endpoint: "https://api.openai.com/v1/chat/completions",
+    APIKey:   "sk-...",
+    Model:    "gpt-4o",
+    Timeout:  15 * time.Second,
+})
+```
+
+If `Timeout` is zero, it defaults to 30 seconds.
+
+## Explaining an enforcement decision
+
+```go
+explanation, err := e.Explain("alice", "/data/1", "read")
+if err != nil {
+    log.Println("AI explanation failed:", err)
+} else {
+    fmt.Println(explanation)
+}
+```
+
+`Explain` accepts the same variadic arguments as `Enforce`. It calls `EnforceEx` internally, so the enforcement result is computed fresh for each call — calling `Explain` is equivalent to calling `Enforce` and then requesting an explanation of the result.
+
+### Example output
+
+Given a simple ACL policy where `alice` has `read` on `/data/1`:
+
+```text
+The request (alice, /data/1, read) was ALLOWED.
+
+The matcher `r.sub == p.sub && r.obj == p.obj && r.act == p.act` was evaluated
+against all policy rules. The rule `alice, /data/1, read` matched exactly —
+alice is the subject, /data/1 is the requested object, and read is the
+requested action. The policy effect `some(where (p.eft == allow))` permits
+access when at least one matching rule has an allow effect, which is satisfied
+here.
+```
+
+## Using an OpenAI-compatible endpoint
+
+Any provider that implements the OpenAI chat completions format works with `AIConfig`. Set `Endpoint` to the provider's URL and `Model` to a model name the provider accepts.
+
+<Tabs>
+  <Tab title="OpenAI">
+    ```go
+    e.SetAIConfig(casbin.AIConfig{
+        Endpoint: "https://api.openai.com/v1/chat/completions",
+        APIKey:   os.Getenv("OPENAI_API_KEY"),
+        Model:    "gpt-4o",
+    })
+    ```
+  </Tab>
+  <Tab title="Azure OpenAI">
+    ```go
+    // Azure exposes a per-deployment endpoint.
+    e.SetAIConfig(casbin.AIConfig{
+        Endpoint: "https://<resource>.openai.azure.com/openai/deployments/<deployment>/chat/completions?api-version=2024-02-01",
+        APIKey:   os.Getenv("AZURE_OPENAI_KEY"),
+        Model:    "gpt-4o",
+    })
+    ```
+  </Tab>
+  <Tab title="Local (Ollama)">
+    ```go
+    // Ollama exposes an OpenAI-compatible endpoint on localhost.
+    e.SetAIConfig(casbin.AIConfig{
+        Endpoint: "http://localhost:11434/v1/chat/completions",
+        APIKey:   "ollama", // Ollama ignores the key but the field must be non-empty.
+        Model:    "llama3",
+        Timeout:  60 * time.Second, // Local models can be slower.
+    })
+    ```
+  </Tab>
+</Tabs>
+
+## Error handling
+
+`Explain` returns an error in the following cases:
+
+| Error | Cause |
+|---|---|
+| `AI config not set, use SetAIConfig first` | `SetAIConfig` was never called or `Endpoint` is empty. |
+| `failed to enforce: ...` | `EnforceEx` returned an error (e.g., model load failure). |
+| `API error: ...` | The API responded with an error object in the response body. |
+| `API returned status <N>: ...` | The API returned a non-200 HTTP status (e.g., 401, 429, 500). |
+| `no response from AI` | The API returned an empty `choices` array. |
+
+```go
+explanation, err := e.Explain("alice", "/secret", "delete")
+if err != nil {
+    // Log the error but do not expose the raw message to end users.
+    log.Printf("explain error: %v", err)
+    return
+}
+fmt.Println(explanation)
+```
+
+<Warning>
+`Explain` sends your full policy — all rules currently loaded into the enforcer — to the configured AI endpoint. Do not use it with policies that contain secrets or sensitive personal data unless you trust the endpoint with that information.
+</Warning>
+
+## Full example
+
+```go
+package main
+
+import (
+    "fmt"
+    "log"
+    "os"
+    "time"
+
+    "github.com/casbin/casbin/v3"
+)
+
+func main() {
+    e, err := casbin.NewEnforcer("model.conf", "policy.csv")
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    e.SetAIConfig(casbin.AIConfig{
+        Endpoint: "https://api.openai.com/v1/chat/completions",
+        APIKey:   os.Getenv("OPENAI_API_KEY"),
+        Model:    "gpt-4o",
+        Timeout:  20 * time.Second,
+    })
+
+    requests := [][]interface{}{
+        {"alice", "/data/1", "read"},
+        {"bob", "/admin", "delete"},
+    }
+
+    for _, req := range requests {
+        explanation, err := e.Explain(req...)
+        if err != nil {
+            log.Printf("error explaining %v: %v", req, err)
+            continue
+        }
+        fmt.Printf("=== %v ===\n%s\n\n", req, explanation)
+    }
+}
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Enforcer API" icon="code" href="/api/enforcer">
+    Full reference for Enforce, EnforceEx, and related methods.
+  </Card>
+  <Card title="Model syntax" icon="file-code" href="/models/model-syntax">
+    Understanding matchers and effects that the AI explains.
+  </Card>
+  <Card title="How it works" icon="book-open" href="/how-it-works">
+    Casbin's evaluation pipeline that Explain builds on.
+  </Card>
+  <Card title="Enforcer variants" icon="server" href="/advanced/enforcers">
+    Use SyncedEnforcer when calling Explain from concurrent handlers.
+  </Card>
+</CardGroup>

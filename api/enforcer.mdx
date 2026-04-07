@@ -1,0 +1,544 @@
+---
+title: 'Enforcer API'
+description: 'Reference for constructing and using the Casbin enforcer — the central object for policy loading, enforcement, and configuration.'
+---
+
+The `Enforcer` is the main struct in Casbin. It holds the model, adapter, watcher, and role managers, and exposes all enforcement and policy management operations.
+
+All three enforcer types implement the `IEnforcer` interface:
+
+- `Enforcer` — standard, single-threaded enforcer
+- `SyncedEnforcer` — thread-safe wrapper around `Enforcer`, adds a `sync.RWMutex`
+- `CachedEnforcer` — embeds `*Enforcer` and adds in-memory result caching
+
+<Note>
+Import Casbin with `"github.com/casbin/casbin/v3"`. All constructors return `(*Enforcer, error)`.
+</Note>
+
+---
+
+## Constructors
+
+### NewEnforcer
+
+```go
+func NewEnforcer(params ...interface{}) (*Enforcer, error)
+```
+
+Creates an enforcer via file path or an adapter. Accepts a flexible set of arguments:
+
+| Arguments | Behavior |
+|---|---|
+| `(modelPath string, policyPath string)` | Load model and policy from files |
+| `(modelPath string, adapter persist.Adapter)` | Load model from file, policy via adapter |
+| `(model model.Model, adapter persist.Adapter)` | Use a pre-built model and adapter |
+| `(modelPath string)` | Load model from file, no policy |
+| `(model model.Model)` | Use a pre-built model, no policy |
+| `()` | Empty enforcer; call `InitWith*` before use |
+
+```go
+// From files
+e, err := casbin.NewEnforcer("model.conf", "policy.csv")
+
+// From a database adapter
+a := mysqladapter.NewDBAdapter("mysql", "user:pass@tcp(127.0.0.1:3306)/db")
+e, err := casbin.NewEnforcer("model.conf", a)
+
+// From a pre-built model
+m, _ := model.NewModelFromString(`...`)
+e, err := casbin.NewEnforcer(m, a)
+```
+
+### NewSyncedEnforcer
+
+```go
+func NewSyncedEnforcer(params ...interface{}) (*SyncedEnforcer, error)
+```
+
+Creates a thread-safe enforcer. Accepts the same parameters as `NewEnforcer`. Use this when multiple goroutines share a single enforcer instance.
+
+```go
+e, err := casbin.NewSyncedEnforcer("model.conf", "policy.csv")
+e.StartAutoLoadPolicy(5 * time.Second) // reload policy every 5 seconds
+```
+
+### NewCachedEnforcer
+
+```go
+func NewCachedEnforcer(params ...interface{}) (*CachedEnforcer, error)
+```
+
+Creates a caching enforcer that memoizes `Enforce` results. Accepts the same parameters as `NewEnforcer`. The cache uses request arguments as the key.
+
+```go
+e, err := casbin.NewCachedEnforcer("model.conf", "policy.csv")
+e.SetExpireTime(10 * time.Second) // cache TTL
+```
+
+<Tip>
+Use `NewCachedEnforcer` when your policy is mostly static and you have high enforcement throughput. Invalidate the cache after any policy mutation by calling `e.InvalidateCache()`.
+</Tip>
+
+---
+
+## Core enforcement
+
+### Enforce
+
+```go
+func (e *Enforcer) Enforce(rvals ...interface{}) (bool, error)
+```
+
+Decides whether a subject can perform an action on an object. The number and meaning of `rvals` must match the `r` definition in your model.
+
+<ParamField path="rvals" type="...interface{}">
+  Request values. For a standard ACL model this is `(sub, obj, act)`. For RBAC with domains: `(sub, dom, obj, act)`.
+</ParamField>
+
+```go
+ok, err := e.Enforce("alice", "data1", "read")
+// ok == true if alice can read data1
+```
+
+When the enforcer is disabled via `EnableEnforce(false)`, `Enforce` always returns `true`.
+
+---
+
+### EnforceWithMatcher
+
+```go
+func (e *Enforcer) EnforceWithMatcher(matcher string, rvals ...interface{}) (bool, error)
+```
+
+Like `Enforce`, but substitutes the model's matcher with a custom expression at runtime.
+
+<ParamField path="matcher" type="string">
+  A Casbin matcher expression, e.g. `"r.sub == p.sub && r.obj == p.obj"`. Pass `""` to use the model's matcher.
+</ParamField>
+<ParamField path="rvals" type="...interface{}">
+  Request values, same as `Enforce`.
+</ParamField>
+
+```go
+ok, err := e.EnforceWithMatcher("r.sub == p.sub", "alice", "data1", "read")
+```
+
+---
+
+### EnforceEx
+
+```go
+func (e *Enforcer) EnforceEx(rvals ...interface{}) (bool, []string, error)
+```
+
+Like `Enforce`, but also returns the matched policy rule that determined the result.
+
+```go
+ok, rule, err := e.EnforceEx("alice", "data1", "read")
+// rule == ["alice", "data1", "read"] (the matched policy row)
+```
+
+---
+
+### EnforceExWithMatcher
+
+```go
+func (e *Enforcer) EnforceExWithMatcher(matcher string, rvals ...interface{}) (bool, []string, error)
+```
+
+Combines `EnforceWithMatcher` and `EnforceEx`: custom matcher plus matched-rule explanation.
+
+```go
+ok, rule, err := e.EnforceExWithMatcher("r.sub == p.sub", "alice", "data1", "read")
+```
+
+---
+
+### BatchEnforce
+
+```go
+func (e *Enforcer) BatchEnforce(requests [][]interface{}) ([]bool, error)
+```
+
+Enforces multiple requests in one call. The result slice is in the same order as `requests`. Stops and returns on the first error.
+
+<ParamField path="requests" type="[][]interface{}">
+  A slice of request value slices, each structured like a single `Enforce` call.
+</ParamField>
+
+```go
+results, err := e.BatchEnforce([][]interface{}{
+    {"alice", "data1", "read"},
+    {"bob",   "data2", "write"},
+})
+// results[0] == true, results[1] == false
+```
+
+---
+
+### BatchEnforceWithMatcher
+
+```go
+func (e *Enforcer) BatchEnforceWithMatcher(matcher string, requests [][]interface{}) ([]bool, error)
+```
+
+Like `BatchEnforce` with a custom matcher applied to every request.
+
+---
+
+### EnforceContext
+
+```go
+type EnforceContext struct {
+    RType string // request definition key, e.g. "r2"
+    PType string // policy definition key,  e.g. "p2"
+    EType string // effect definition key,  e.g. "e2"
+    MType string // matcher definition key, e.g. "m2"
+}
+
+func NewEnforceContext(suffix string) EnforceContext
+```
+
+Pass an `EnforceContext` as the **first** element of `rvals` to select an alternate model section. Useful when your model contains multiple request/policy definitions.
+
+```go
+ctx := casbin.NewEnforceContext("2") // uses r2, p2, e2, m2
+ok, err := e.Enforce(ctx, "alice", "data1", "read")
+```
+
+---
+
+## Policy loading and saving
+
+### LoadPolicy
+
+```go
+func (e *Enforcer) LoadPolicy() error
+```
+
+Reloads all policy rules from the adapter. Clears the current in-memory policy first, then rebuilds role links. Runs any registered detectors after loading.
+
+```go
+err := e.LoadPolicy()
+```
+
+---
+
+### SavePolicy
+
+```go
+func (e *Enforcer) SavePolicy() error
+```
+
+Writes the current in-memory policy back to the adapter. Returns an error if the policy is filtered (partial), because saving a filtered policy would overwrite all rules with an incomplete set.
+
+```go
+err := e.SavePolicy()
+```
+
+---
+
+### LoadFilteredPolicy
+
+```go
+func (e *Enforcer) LoadFilteredPolicy(filter interface{}) error
+```
+
+Clears the in-memory policy and loads only the rules that match `filter`. Requires a `FilteredAdapter`.
+
+<ParamField path="filter" type="interface{}">
+  An adapter-specific filter object. The shape depends on the adapter in use.
+</ParamField>
+
+```go
+err := e.LoadFilteredPolicy(&fileadapter.Filter{
+    P: []string{"alice"},
+})
+```
+
+---
+
+### LoadIncrementalFilteredPolicy
+
+```go
+func (e *Enforcer) LoadIncrementalFilteredPolicy(filter interface{}) error
+```
+
+Like `LoadFilteredPolicy` but **appends** matched rules to the existing in-memory policy instead of replacing it.
+
+---
+
+### ClearPolicy
+
+```go
+func (e *Enforcer) ClearPolicy()
+```
+
+Removes all policy rules from memory. Does not affect the adapter.
+
+---
+
+### IsFiltered
+
+```go
+func (e *Enforcer) IsFiltered() bool
+```
+
+Returns `true` if the current in-memory policy was loaded via `LoadFilteredPolicy` and therefore represents only a subset of the stored rules.
+
+---
+
+## Configuration
+
+### EnableEnforce
+
+```go
+func (e *Enforcer) EnableEnforce(enable bool)
+```
+
+Enables or disables policy enforcement. When disabled, `Enforce` always returns `true`.
+
+<ParamField path="enable" type="bool">
+  `true` to enforce (default); `false` to allow all requests.
+</ParamField>
+
+---
+
+### EnableAutoSave
+
+```go
+func (e *Enforcer) EnableAutoSave(autoSave bool)
+```
+
+Controls whether policy mutations (AddPolicy, RemovePolicy, etc.) are immediately persisted to the adapter. Enabled by default.
+
+<ParamField path="autoSave" type="bool">
+  `true` to persist mutations automatically (default); `false` to accumulate changes in memory only.
+</ParamField>
+
+---
+
+### EnableAutoBuildRoleLinks
+
+```go
+func (e *Enforcer) EnableAutoBuildRoleLinks(autoBuildRoleLinks bool)
+```
+
+Controls whether role inheritance links are rebuilt automatically after a policy change. Enabled by default.
+
+<ParamField path="autoBuildRoleLinks" type="bool">
+  `true` to rebuild role links automatically (default); `false` to require a manual `BuildRoleLinks` call.
+</ParamField>
+
+---
+
+### EnableAutoNotifyWatcher
+
+```go
+func (e *Enforcer) EnableAutoNotifyWatcher(enable bool)
+```
+
+Controls whether the watcher is notified after each policy mutation. Enabled by default.
+
+<ParamField path="enable" type="bool">
+  `true` to notify the watcher automatically (default); `false` to suppress watcher calls.
+</ParamField>
+
+---
+
+### EnableAcceptJsonRequest
+
+```go
+func (e *Enforcer) EnableAcceptJsonRequest(acceptJsonRequest bool)
+```
+
+When enabled, string request values that look like JSON objects or arrays are automatically parsed into `map[string]interface{}` before matching. Useful for ABAC policies that inspect attributes.
+
+<ParamField path="acceptJsonRequest" type="bool">
+  `true` to parse JSON strings in request values; `false` to treat all values as plain strings (default).
+</ParamField>
+
+```go
+e.EnableAcceptJsonRequest(true)
+ok, err := e.Enforce(`{"Name":"alice","Age":25}`, "data1", "read")
+```
+
+---
+
+## Model and adapter accessors
+
+### GetModel / SetModel
+
+```go
+func (e *Enforcer) GetModel() model.Model
+func (e *Enforcer) SetModel(m model.Model)
+```
+
+Get or replace the current model. `SetModel` reinitializes the enforcer (clears role managers, resets matcher cache).
+
+---
+
+### GetAdapter / SetAdapter
+
+```go
+func (e *Enforcer) GetAdapter() persist.Adapter
+func (e *Enforcer) SetAdapter(adapter persist.Adapter)
+```
+
+Get or replace the current adapter. `SetAdapter` does not reload the policy — call `LoadPolicy` afterwards if needed.
+
+---
+
+### SetWatcher
+
+```go
+func (e *Enforcer) SetWatcher(watcher persist.Watcher) error
+```
+
+Registers a watcher. For a plain `Watcher`, this automatically sets the update callback to `LoadPolicy`. For a `WatcherEx`, no default callback is set because each operation has its own method.
+
+<ParamField path="watcher" type="persist.Watcher">
+  The watcher instance to register. See [Watcher interface](/api/watcher-interface).
+</ParamField>
+
+```go
+w, _ := rediswatcher.NewWatcher("localhost:6379")
+err := e.SetWatcher(w)
+```
+
+---
+
+### GetRoleManager / SetRoleManager
+
+```go
+func (e *Enforcer) GetRoleManager() rbac.RoleManager
+func (e *Enforcer) SetRoleManager(rm rbac.RoleManager)
+```
+
+Get or replace the role manager for the default `g` policy section.
+
+```go
+rm := defaultrolemanager.NewRoleManager(10)
+e.SetRoleManager(rm)
+```
+
+---
+
+### GetNamedRoleManager / SetNamedRoleManager
+
+```go
+func (e *Enforcer) GetNamedRoleManager(ptype string) rbac.RoleManager
+func (e *Enforcer) SetNamedRoleManager(ptype string, rm rbac.RoleManager)
+```
+
+Get or set the role manager for a named grouping policy section (e.g., `"g2"`).
+
+---
+
+### SetEffector
+
+```go
+func (e *Enforcer) SetEffector(eft effector.Effector)
+```
+
+Replaces the policy effect combiner. The default effector handles `some(where (p_eft == allow))` and `!some(where (p_eft == deny))` semantics.
+
+---
+
+## Role link management
+
+### BuildRoleLinks
+
+```go
+func (e *Enforcer) BuildRoleLinks() error
+```
+
+Manually rebuilds all role inheritance relations from the grouping policy. Call this after making bulk grouping policy changes with `EnableAutoBuildRoleLinks(false)`.
+
+---
+
+### BuildIncrementalRoleLinks
+
+```go
+func (e *Enforcer) BuildIncrementalRoleLinks(op model.PolicyOp, ptype string, rules [][]string) error
+```
+
+Applies an incremental update to the role graph without a full rebuild.
+
+<ParamField path="op" type="model.PolicyOp">
+  `model.PolicyAdd` or `model.PolicyRemove`.
+</ParamField>
+<ParamField path="ptype" type="string">
+  The grouping policy type, e.g. `"g"`.
+</ParamField>
+<ParamField path="rules" type="[][]string">
+  The grouping rules that were added or removed.
+</ParamField>
+
+---
+
+## Matching functions
+
+### AddNamedMatchingFunc
+
+```go
+func (e *Enforcer) AddNamedMatchingFunc(ptype, name string, fn rbac.MatchingFunc) bool
+```
+
+Adds a subject-level matching function to a named role manager. Use this to support wildcard or pattern-based subject matching in role inheritance.
+
+```go
+e.AddNamedMatchingFunc("g", "keyMatch", util.KeyMatch)
+```
+
+---
+
+### AddNamedDomainMatchingFunc
+
+```go
+func (e *Enforcer) AddNamedDomainMatchingFunc(ptype, name string, fn rbac.MatchingFunc) bool
+```
+
+Adds a domain-level matching function to a named role manager.
+
+```go
+e.AddNamedDomainMatchingFunc("g", "keyMatch", util.KeyMatch)
+```
+
+---
+
+## AI explanation
+
+### SetAIConfig
+
+```go
+func (e *Enforcer) SetAIConfig(config AIConfig)
+```
+
+Configures an OpenAI-compatible endpoint for generating natural-language explanations of enforcement decisions.
+
+```go
+e.SetAIConfig(casbin.AIConfig{
+    Endpoint: "https://api.openai.com/v1/chat/completions",
+    APIKey:   os.Getenv("OPENAI_KEY"),
+    Model:    "gpt-4",
+    Timeout:  30 * time.Second,
+})
+```
+
+### Explain
+
+```go
+func (e *Enforcer) Explain(rvals ...interface{}) (string, error)
+```
+
+Runs `EnforceEx` internally, then sends the result and matched rules to the configured AI endpoint and returns a natural-language explanation.
+
+```go
+explanation, err := e.Explain("alice", "data1", "read")
+fmt.Println(explanation)
+```
+
+<Warning>
+`Explain` makes an outbound HTTP request on every call. Requires `SetAIConfig` first.
+</Warning>

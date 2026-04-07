@@ -1,0 +1,260 @@
+---
+title: "ABAC (Attribute-Based Access Control)"
+description: "Grant or deny access based on the attributes of subjects and resources, evaluated at request time without static policy rows."
+---
+
+Attribute-Based Access Control evaluates conditions against the actual properties of the requester, the resource, and the environment at the moment of the request. Instead of storing `alice, data1, read` as a policy row, you store an expression like `r.sub == r.obj.Owner` and pass real objects to the enforcer.
+
+ABAC is more expressive than [RBAC](/models/rbac) but requires your application to supply structured data on every enforcement call.
+
+<CardGroup cols={2}>
+  <Card title="RBAC" icon="users" href="/models/rbac">
+    Role-based model for group permissions
+  </Card>
+  <Card title="Model syntax" icon="code" href="/models/model-syntax">
+    Built-in functions and matcher syntax
+  </Card>
+  <Card title="Enforcer API" icon="terminal" href="/api/enforcer">
+    Enforce calls and batch evaluation
+  </Card>
+  <Card title="Policy adapters" icon="database" href="/policy/adapters">
+    Load policies from various backends
+  </Card>
+</CardGroup>
+
+---
+
+## Basic ABAC model
+
+The distinguishing feature of ABAC in Casbin is the matcher expression: it reads fields directly from the request values rather than comparing them to stored policy strings.
+
+### Model file
+
+```ini abac_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == r.obj.Owner
+```
+
+The matcher `r.sub == r.obj.Owner` does not reference `p.*` at all. Access is granted when the request subject equals the `Owner` field of the request object. No policy rows are needed for this check.
+
+<Note>
+Because this model's matcher does not depend on policy rows, you can create an enforcer with just the model file and no policy file: `casbin.NewEnforcer("abac_model.conf")`.
+</Note>
+
+---
+
+## Go example with structs
+
+Pass a Go struct as the `obj` argument to `Enforce`. Casbin reads exported fields using reflection.
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/casbin/casbin/v3"
+)
+
+type Resource struct {
+    Name  string
+    Owner string
+}
+
+func main() {
+    e, err := casbin.NewEnforcer("abac_model.conf")
+    if err != nil {
+        panic(err)
+    }
+
+    data1 := Resource{Name: "data1", Owner: "alice"}
+    data2 := Resource{Name: "data2", Owner: "bob"}
+
+    // alice owns data1
+    ok, _ := e.Enforce("alice", data1, "read")
+    fmt.Println(ok) // true
+
+    ok, _ = e.Enforce("alice", data1, "write")
+    fmt.Println(ok) // true
+
+    // alice does not own data2
+    ok, _ = e.Enforce("alice", data2, "read")
+    fmt.Println(ok) // false
+
+    // bob owns data2
+    ok, _ = e.Enforce("bob", data2, "read")
+    fmt.Println(ok) // true
+}
+```
+
+### Using maps instead of structs
+
+Pass a `map[string]interface{}` when you cannot define a concrete type ahead of time:
+
+```go
+data1 := map[string]interface{}{
+    "Name":  "data1",
+    "Owner": "alice",
+}
+
+ok, _ := e.Enforce("alice", data1, "read")
+fmt.Println(ok) // true
+```
+
+### Using JSON strings
+
+Enable JSON request parsing to pass serialised objects:
+
+```go
+e.EnableAcceptJsonRequest(true)
+
+data1Json := `{"Name": "data1", "Owner": "alice"}`
+
+ok, _ := e.Enforce("alice", data1Json, "read")
+fmt.Println(ok) // true
+```
+
+---
+
+## Complex attribute conditions
+
+Matchers can reference any exported field and use comparison operators, boolean logic, and the `in` operator for slice membership.
+
+```go
+// Custom matcher testing multiple fields
+matcher := `"moderator" IN r.sub.Roles && r.sub.Enabled == true && r.sub.Age >= 21`
+
+type Subject struct {
+    Roles   []interface{}
+    Enabled bool
+    Age     int
+    Name    string
+}
+
+sub := Subject{
+    Roles:   []interface{}{"user", "moderator"},
+    Enabled: true,
+    Age:     30,
+    Name:    "alice",
+}
+
+// Set the matcher programmatically
+e.GetModel()["m"]["m"].Value = casbin_util.RemoveComments(casbin_util.EscapeAssertion(matcher))
+
+ok, _ := e.Enforce(sub, "", "")
+fmt.Println(ok) // true
+```
+
+<Warning>
+When using the `in` operator with slice fields, declare the field type as `[]interface{}`, not `[]string`. The evaluator requires `interface{}` elements.
+</Warning>
+
+---
+
+## Rule-based ABAC
+
+Rule-based ABAC stores expressions inside policy rows rather than hardcoding them in the matcher. This lets you manage conditions through the policy file without changing the model.
+
+### Model file
+
+```ini abac_rule_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub_rule, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = eval(p.sub_rule) && r.obj == p.obj && r.act == p.act
+```
+
+The `eval()` function evaluates the string value of `p.sub_rule` as an expression in the context of the current request. `r.sub` is accessible inside the evaluated string.
+
+### Policy file
+
+```csv abac_rule_policy.csv
+p, r.sub.Age > 18, /data1, read
+p, r.sub.Age < 60, /data2, write
+```
+
+Each row defines an age-based condition for a specific resource and action.
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/casbin/casbin/v3"
+)
+
+type Subject struct {
+    Name string
+    Age  int
+}
+
+func main() {
+    e, err := casbin.NewEnforcer("abac_rule_model.conf", "abac_rule_policy.csv")
+    if err != nil {
+        panic(err)
+    }
+
+    young := Subject{Name: "alice", Age: 16}  // Age <= 18
+    adult := Subject{Name: "alice", Age: 20}  // 18 < Age < 60
+    senior := Subject{Name: "alice", Age: 65} // Age >= 60
+
+    // young (age 16): fails r.sub.Age > 18
+    ok, _ := e.Enforce(young, "/data1", "read")
+    fmt.Println(ok) // false
+
+    // young (age 16): passes r.sub.Age < 60
+    ok, _ = e.Enforce(young, "/data2", "write")
+    fmt.Println(ok) // true
+
+    // adult (age 20): passes both rules
+    ok, _ = e.Enforce(adult, "/data1", "read")
+    fmt.Println(ok) // true
+
+    ok, _ = e.Enforce(adult, "/data2", "write")
+    fmt.Println(ok) // true
+
+    // senior (age 65): passes r.sub.Age > 18 but fails r.sub.Age < 60
+    ok, _ = e.Enforce(senior, "/data1", "read")
+    fmt.Println(ok) // true
+
+    ok, _ = e.Enforce(senior, "/data2", "write")
+    fmt.Println(ok) // false
+}
+```
+
+---
+
+## ABAC vs RBAC
+
+<AccordionGroup>
+  <Accordion title="When to choose ABAC">
+    - Access decisions depend on resource ownership, time of day, IP address, or other runtime values.
+    - The set of subjects or resources is dynamic and cannot be fully enumerated in policy rows.
+    - Conditions are too fine-grained for roles (for example, "allow only if the document is in draft state and the user's department matches").
+  </Accordion>
+  <Accordion title="When to choose RBAC">
+    - Permissions are stable and map naturally to job functions or groups.
+    - You need a clear audit trail of who has which role.
+    - Your enforcement calls do not have structured objects available — only string identifiers.
+  </Accordion>
+  <Accordion title="Combining RBAC and ABAC">
+    Casbin models are composable. You can add a `[role_definition]` section to an ABAC model and use both `g(r.sub, p.sub)` and attribute expressions in the same matcher. This enables patterns such as "the user must be in the admin role AND own the resource."
+  </Accordion>
+</AccordionGroup>

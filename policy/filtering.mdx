@@ -1,0 +1,186 @@
+---
+title: "Filtered policies"
+description: "Load only the policy rules you need using the FilteredAdapter interface — ideal for multi-tenant systems and large policy sets."
+---
+
+A **filtered adapter** lets Casbin load a subset of policy rules from storage rather than everything at once. Instead of reading every rule on startup, you supply a filter and only the matching rules are loaded into memory. This is useful for:
+
+- **Multi-tenant applications** — each request context loads rules for a single tenant/domain, keeping the in-memory footprint small.
+- **Large policy sets** — avoid loading thousands of irrelevant rules when only a fraction apply to the current node or request context.
+- **Incremental loading** — append additional filtered slices on top of an already-loaded policy without discarding existing rules.
+
+## The `FilteredAdapter` interface
+
+Any adapter that supports filtering implements `persist.FilteredAdapter`:
+
+```go
+// FilteredAdapter is the interface for Casbin adapters supporting filtered policies.
+type FilteredAdapter interface {
+    Adapter
+
+    // LoadFilteredPolicy loads only policy rules that match the filter.
+    LoadFilteredPolicy(model model.Model, filter interface{}) error
+    // IsFiltered returns true if the loaded policy has been filtered.
+    IsFiltered() bool
+}
+```
+
+The `filter` parameter type is intentionally `interface{}` — each adapter defines its own filter struct. The built-in file adapter uses `fileadapter.Filter`:
+
+```go
+// Filter defines the filtering rules for a FilteredAdapter's policy.
+// Empty values are ignored; all non-empty values must match.
+type Filter struct {
+    P  []string
+    G  []string
+    G1 []string
+    G2 []string
+    G3 []string
+    G4 []string
+    G5 []string
+}
+```
+
+Each slice corresponds to a policy type (`p`, `g`, `g1`, …). Fields within the slice correspond to the columns of a rule in order. An empty string `""` is a wildcard that matches any value in that position.
+
+## `LoadFilteredPolicy` vs `LoadPolicy`
+
+| Method | Behavior | Sets `IsFiltered()` |
+|--------|----------|---------------------|
+| `LoadPolicy` | Clears the model and loads **all** rules | `false` |
+| `LoadFilteredPolicy(filter)` | Clears the model and loads **matching** rules only | `true` |
+| `LoadFilteredPolicy(nil)` | Equivalent to `LoadPolicy` | `false` |
+
+<Warning>
+  You cannot call `SavePolicy` on a filtered enforcer. Casbin returns an error
+  to prevent accidentally overwriting the full policy with an incomplete
+  in-memory snapshot. Always reload the complete policy before saving.
+</Warning>
+
+## Example: loading rules for a single domain
+
+The file adapter's `Filter` struct maps position-by-position to the columns of each rule. An empty string matches anything; a non-empty string must match exactly.
+
+Given this policy file:
+
+```csv rbac_with_domains_policy.csv
+p, admin, domain1, data1, read
+p, admin, domain1, data1, write
+p, admin, domain2, data2, read
+p, admin, domain2, data2, write
+
+g, alice, admin, domain1
+g, bob,   admin, domain2
+```
+
+Load only `domain1` rules:
+
+```go
+package main
+
+import (
+    "log"
+    "github.com/casbin/casbin/v3"
+    fileadapter "github.com/casbin/casbin/v3/persist/file-adapter"
+)
+
+func main() {
+    adapter := fileadapter.NewFilteredAdapter("rbac_with_domains_policy.csv")
+    e, err := casbin.NewEnforcer("rbac_with_domains_model.conf", adapter)
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    // Load only rules where the second field (domain) is "domain1".
+    // "" in position 0 means "match any value in the sub/role field".
+    err = e.LoadFilteredPolicy(&fileadapter.Filter{
+        P: []string{"", "domain1"},  // p, *, domain1, ...
+        G: []string{"", "", "domain1"}, // g, *, *, domain1
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    // Only domain1 rules are in memory.
+    // alice is admin in domain1 → true
+    ok, _ := e.Enforce("alice", "domain1", "data1", "read")
+    log.Println(ok) // true
+
+    // domain2 rules were not loaded → false
+    ok, _ = e.Enforce("bob", "domain2", "data2", "read")
+    log.Println(ok) // false
+}
+```
+
+## `LoadIncrementalFilteredPolicy` — appending rule sets
+
+`LoadFilteredPolicy` always **clears** the current policy before loading. If you need to accumulate rules from multiple filtered calls (for example, loading two domains at once), use `LoadIncrementalFilteredPolicy` instead:
+
+```go
+// Load domain1 rules first
+err = e.LoadFilteredPolicy(&fileadapter.Filter{
+    P: []string{"", "domain1"},
+    G: []string{"", "", "domain1"},
+})
+
+// Append domain2 rules without clearing domain1
+err = e.LoadIncrementalFilteredPolicy(&fileadapter.Filter{
+    P: []string{"", "domain2"},
+    G: []string{"", "", "domain2"},
+})
+
+// Both domains are now in memory
+ok, _ := e.Enforce("alice", "domain1", "data1", "read") // true
+ok, _ = e.Enforce("bob", "domain2", "data2", "read")    // true
+```
+
+## Checking the filtered state
+
+Use `IsFiltered` to determine whether the current in-memory policy is a partial view:
+
+```go
+if e.IsFiltered() {
+    log.Println("warning: policy is filtered — SavePolicy is disabled")
+}
+```
+
+## Using a filtered adapter with a database
+
+Community database adapters that implement `FilteredAdapter` accept adapter-specific filter types. The pattern is the same as with the file adapter:
+
+```go
+// Example shape — exact types depend on the adapter package you use
+filter := &myadapter.Filter{
+    TenantID: "acme",
+}
+err = e.LoadFilteredPolicy(filter)
+```
+
+<Tip>
+  In a multi-tenant HTTP service, call `LoadFilteredPolicy` with the tenant ID
+  extracted from each request context rather than sharing one fully-loaded
+  enforcer across all tenants. This isolates rule sets and reduces memory
+  pressure.
+</Tip>
+
+<Note>
+  Check the [Casbin ecosystem](https://casbin.org/docs/adapters) to find whether
+  your database adapter supports `FilteredAdapter`. Not all community adapters
+  implement filtered loading — those that do document their filter struct type
+  in their README.
+</Note>
+
+<CardGroup cols={2}>
+  <Card title="Policy adapters" icon="database" href="/policy/adapters">
+    Understand the full Adapter interface and how to implement one.
+  </Card>
+  <Card title="Policy files" icon="file-csv" href="/policy/policy-file">
+    Learn the CSV policy file format used by the file adapter.
+  </Card>
+  <Card title="RBAC model" icon="users" href="/models/rbac">
+    Domain-scoped RBAC is a common use case for filtered loading.
+  </Card>
+  <Card title="Adapter interface reference" icon="code" href="/api/adapter-interface">
+    Full API reference for FilteredAdapter and related interfaces.
+  </Card>
+</CardGroup>

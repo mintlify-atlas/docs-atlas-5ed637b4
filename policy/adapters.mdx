@@ -1,0 +1,230 @@
+---
+title: "Policy adapters"
+description: "Understand the Adapter interface, use the built-in file and string adapters, implement a custom adapter, and learn about BatchAdapter and UpdatableAdapter."
+---
+
+An **adapter** is the bridge between Casbin's in-memory policy model and your storage backend. Every enforcer holds a reference to exactly one adapter. When you call `LoadPolicy`, Casbin asks the adapter to read rules from storage and populate the model. When you call `SavePolicy`, it asks the adapter to write the current model back to storage.
+
+## The `Adapter` interface
+
+All adapters implement the `persist.Adapter` interface defined in `persist/adapter.go`:
+
+```go
+// Adapter is the interface for Casbin adapters.
+type Adapter interface {
+    // LoadPolicy loads all policy rules from the storage.
+    LoadPolicy(model model.Model) error
+    // SavePolicy saves all policy rules to the storage.
+    SavePolicy(model model.Model) error
+
+    // AddPolicy adds a policy rule to the storage.
+    // This is part of the Auto-Save feature.
+    AddPolicy(sec string, ptype string, rule []string) error
+    // RemovePolicy removes a policy rule from the storage.
+    // This is part of the Auto-Save feature.
+    RemovePolicy(sec string, ptype string, rule []string) error
+    // RemoveFilteredPolicy removes policy rules that match the filter from the storage.
+    // This is part of the Auto-Save feature.
+    RemoveFilteredPolicy(sec string, ptype string, fieldIndex int, fieldValues ...string) error
+}
+```
+
+The `sec` parameter is the section character (`"p"` or `"g"`), and `ptype` is the policy type name (e.g. `"p"`, `"g"`, `"g2"`).
+
+## Built-in adapters
+
+### File adapter
+
+The file adapter reads rules from and writes rules to a CSV file on disk. It is the default adapter when you pass a file path to `NewEnforcer`.
+
+```go
+import (
+    "github.com/casbin/casbin/v3"
+    fileadapter "github.com/casbin/casbin/v3/persist/file-adapter"
+)
+
+// Option 1 — implicit (NewEnforcer detects a string path)
+e, err := casbin.NewEnforcer("model.conf", "policy.csv")
+
+// Option 2 — explicit adapter construction
+adapter := fileadapter.NewAdapter("policy.csv")
+e, err := casbin.NewEnforcer("model.conf", adapter)
+```
+
+<Warning>
+  The built-in file adapter does **not** implement `AddPolicy`,
+  `RemovePolicy`, or `RemoveFilteredPolicy`. Calling these methods returns an
+  error. Use `SavePolicy` to persist all in-memory changes at once, or switch
+  to a database adapter for incremental updates.
+</Warning>
+
+### String adapter
+
+The string adapter loads policy rules from a raw newline-delimited string. It is useful in tests or serverless environments where you want to supply policy inline without a file system.
+
+```go
+import (
+    "github.com/casbin/casbin/v3"
+    stringadapter "github.com/casbin/casbin/v3/persist/string-adapter"
+)
+
+policy := `p, alice, data1, read
+p, bob, data2, write
+g, alice, data2_admin`
+
+adapter := stringadapter.NewAdapter(policy)
+e, err := casbin.NewEnforcer("model.conf", adapter)
+```
+
+After calling `SavePolicy`, the updated rules are written back into the adapter's `Line` field — no file I/O occurs.
+
+## Swapping adapters at runtime
+
+You can replace the adapter on an existing enforcer with `SetAdapter`, then reload the policy:
+
+```go
+newAdapter := fileadapter.NewAdapter("updated_policy.csv")
+e.SetAdapter(newAdapter)
+
+if err := e.LoadPolicy(); err != nil {
+    log.Fatal(err)
+}
+```
+
+## Implementing a custom adapter
+
+To persist policies in a database, cache, or any other store, implement the `Adapter` interface. The minimal skeleton below shows the required method signatures:
+
+```go
+package myadapter
+
+import (
+    "github.com/casbin/casbin/v3/model"
+    "github.com/casbin/casbin/v3/persist"
+)
+
+type MyAdapter struct {
+    // your DB connection, config, etc.
+}
+
+func NewAdapter(dsn string) *MyAdapter {
+    return &MyAdapter{ /* connect to DB */ }
+}
+
+// LoadPolicy reads all rules from storage and calls persist.LoadPolicyArray
+// for each rule to add it to the model.
+func (a *MyAdapter) LoadPolicy(m model.Model) error {
+    // rows, err := a.db.Query("SELECT ptype, v0, v1, v2, v3, v4, v5 FROM casbin_rule")
+    // for rows.Next() {
+    //     rule := []string{ptype, v0, v1, ...}
+    //     persist.LoadPolicyArray(rule, m)
+    // }
+    return nil
+}
+
+// SavePolicy writes the full in-memory model to storage (replace-all semantics).
+func (a *MyAdapter) SavePolicy(m model.Model) error {
+    // Truncate existing rules, then insert all rules from the model.
+    return nil
+}
+
+// AddPolicy inserts a single rule into storage (called by Auto-Save).
+func (a *MyAdapter) AddPolicy(sec string, ptype string, rule []string) error {
+    return nil
+}
+
+// RemovePolicy deletes a single rule from storage (called by Auto-Save).
+func (a *MyAdapter) RemovePolicy(sec string, ptype string, rule []string) error {
+    return nil
+}
+
+// RemoveFilteredPolicy deletes rules matching the given field filter.
+// fieldIndex is the 0-based index of the first field to match.
+func (a *MyAdapter) RemoveFilteredPolicy(sec string, ptype string, fieldIndex int, fieldValues ...string) error {
+    return nil
+}
+```
+
+Register your adapter with an enforcer the same way as any other adapter:
+
+```go
+adapter := myadapter.NewAdapter("postgres://user:pass@localhost/mydb")
+e, err := casbin.NewEnforcer("model.conf", adapter)
+```
+
+### Using `persist.LoadPolicyArray`
+
+Inside `LoadPolicy`, use the helper `persist.LoadPolicyArray` to add a rule slice to the model. The slice must start with the policy type (`"p"`, `"g"`, etc.):
+
+```go
+// rule = ["p", "alice", "data1", "read"]
+if err := persist.LoadPolicyArray(rule, m); err != nil {
+    return err
+}
+```
+
+## Extended adapter interfaces
+
+### `BatchAdapter`
+
+`BatchAdapter` extends `Adapter` with methods for adding or removing multiple rules in a single call, reducing round-trips to storage:
+
+```go
+// BatchAdapter is the interface for Casbin adapters with multiple add and remove policy functions.
+type BatchAdapter interface {
+    Adapter
+    // AddPolicies adds policy rules to the storage.
+    AddPolicies(sec string, ptype string, rules [][]string) error
+    // RemovePolicies removes policy rules from the storage.
+    RemovePolicies(sec string, ptype string, rules [][]string) error
+}
+```
+
+Casbin automatically uses the batch methods when your adapter implements this interface and you call `AddPolicies` / `RemovePolicies` on the enforcer.
+
+### `UpdatableAdapter`
+
+`UpdatableAdapter` extends `Adapter` with in-place update semantics, avoiding a delete-then-insert cycle:
+
+```go
+// UpdatableAdapter is the interface for Casbin adapters with add update policy function.
+type UpdatableAdapter interface {
+    Adapter
+    // UpdatePolicy updates a policy rule from storage.
+    UpdatePolicy(sec string, ptype string, oldRule, newRule []string) error
+    // UpdatePolicies updates some policy rules to storage, like db, redis.
+    UpdatePolicies(sec string, ptype string, oldRules, newRules [][]string) error
+    // UpdateFilteredPolicies deletes old rules and adds new rules.
+    UpdateFilteredPolicies(sec string, ptype string, newRules [][]string, fieldIndex int, fieldValues ...string) ([][]string, error)
+}
+```
+
+## Community adapters
+
+The Casbin ecosystem provides adapters for many popular databases and stores, including:
+
+- **Relational databases** — PostgreSQL, MySQL, SQLite, SQL Server
+- **Document databases** — MongoDB
+- **Key-value stores** — Redis
+- **Cloud storage** — AWS S3, Google Cloud Storage
+
+<Note>
+  Community adapters are maintained outside the core repository. Browse the
+  full list at the [Casbin ecosystem](https://casbin.org/docs/adapters) page to
+  find an adapter for your storage backend, or to publish your own.
+</Note>
+
+<CardGroup cols={2}>
+  <Card title="Policy files" icon="file-csv" href="/policy/policy-file">
+    Learn the CSV format used by the built-in file adapter.
+  </Card>
+  <Card title="Filtered policies" icon="filter" href="/policy/filtering">
+    Load only a subset of rules with the FilteredAdapter interface.
+  </Card>
+  <Card title="Watchers" icon="bell" href="/policy/watchers">
+    Keep policy in sync across distributed nodes.
+  </Card>
+  <Card title="Adapter interface reference" icon="code" href="/api/adapter-interface">
+    Full API reference for all adapter interfaces.
+  </Card>
+</CardGroup>

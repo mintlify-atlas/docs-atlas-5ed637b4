@@ -1,0 +1,216 @@
+---
+title: "ACL (Access Control List)"
+description: "Define permissions by mapping individual subjects directly to objects and actions, with no role indirection."
+---
+
+Access Control Lists are the simplest authorization model. Every permission is an explicit row that says: **this subject can do this action on this object**. There are no roles, no groups, and no inheritance — only direct grants.
+
+ACL scales well for small user populations where relationships are stable and enumerable. When the number of users or resources grows large, or when you need to manage groups of users with shared permissions, consider [RBAC](/models/rbac) instead.
+
+<CardGroup cols={2}>
+  <Card title="RBAC" icon="users" href="/models/rbac">
+    Add role inheritance on top of ACL
+  </Card>
+  <Card title="ABAC" icon="tag" href="/models/abac">
+    Grant access based on attribute conditions
+  </Card>
+  <Card title="Model syntax" icon="code" href="/models/model-syntax">
+    Full reference for model files
+  </Card>
+  <Card title="Policy files" icon="file-text" href="/policy/policy-file">
+    Store and load policies from CSV
+  </Card>
+</CardGroup>
+
+---
+
+## Basic ACL model
+
+The model file defines the shape of requests, policies, effect logic, and the matcher expression. The policy file lists the actual permission rows.
+
+### Model file
+
+```ini basic_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+```
+
+**Section breakdown:**
+
+| Section | Key | Meaning |
+|---|---|---|
+| `request_definition` | `r` | A request carries three values: subject, object, action |
+| `policy_definition` | `p` | A policy row also has three fields: subject, object, action |
+| `policy_effect` | `e` | The request is allowed if at least one matching policy has effect `allow` |
+| `matchers` | `m` | A policy matches when all three fields equal the request values |
+
+### Policy file
+
+```csv basic_policy.csv
+p, alice, data1, read
+p, bob, data2, write
+```
+
+This grants `alice` read access to `data1` and `bob` write access to `data2`. Any other combination is denied.
+
+---
+
+## Go example
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/casbin/casbin/v3"
+)
+
+func main() {
+    e, err := casbin.NewEnforcer("basic_model.conf", "basic_policy.csv")
+    if err != nil {
+        panic(err)
+    }
+
+    // alice can read data1
+    ok, _ := e.Enforce("alice", "data1", "read")
+    fmt.Println(ok) // true
+
+    // alice cannot write data1 — no such policy row
+    ok, _ = e.Enforce("alice", "data1", "write")
+    fmt.Println(ok) // false
+
+    // bob can write data2
+    ok, _ = e.Enforce("bob", "data2", "write")
+    fmt.Println(ok) // true
+}
+```
+
+<Tip>
+Pass the model and policy paths as the first two arguments to `NewEnforcer`. Casbin infers the adapter type from the file extension — `.csv` files are loaded as file adapters automatically.
+</Tip>
+
+---
+
+## Variants
+
+### ACL with superuser
+
+A superuser (root) bypasses all policy checks regardless of what is in the policy file. The matcher adds an `||` clause that matches whenever the subject is `"root"`.
+
+```ini basic_with_root_model.conf
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act || r.sub == "root"
+```
+
+Any request where `r.sub == "root"` evaluates the entire matcher expression to `true`, so the root subject is always allowed without needing a policy row.
+
+```go
+ok, _ := e.Enforce("root", "any_resource", "any_action")
+fmt.Println(ok) // true — root always passes
+```
+
+<Note>
+The superuser name (`"root"`) is hardcoded in the matcher. Change it to any string that fits your application.
+</Note>
+
+---
+
+### ACL without users
+
+When your system has no concept of individual users — for example, a daemon or service accessing shared resources — drop the `sub` field entirely.
+
+```ini basic_without_users_model.conf
+[request_definition]
+r = obj, act
+
+[policy_definition]
+p = obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.obj == p.obj && r.act == p.act
+```
+
+A matching policy row needs only two fields:
+
+```csv
+p, data1, read
+p, data2, write
+```
+
+Enforcement calls omit the subject:
+
+```go
+ok, _ := e.Enforce("data1", "read")
+fmt.Println(ok) // true
+```
+
+---
+
+### ACL without resources
+
+When the action alone determines whether access is granted — for example, a CLI tool where every user either can or cannot run a command — drop the `obj` field.
+
+```ini basic_without_resources_model.conf
+[request_definition]
+r = sub, act
+
+[policy_definition]
+p = sub, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == p.sub && r.act == p.act
+```
+
+```csv
+p, alice, read
+p, bob, write
+```
+
+```go
+ok, _ := e.Enforce("alice", "read")
+fmt.Println(ok) // true
+```
+
+---
+
+## When to use ACL
+
+<AccordionGroup>
+  <Accordion title="Good fit: small, stable user sets">
+    ACL is ideal when the number of subjects is small and permissions change infrequently. Every grant is explicit, making the policy file easy to audit.
+  </Accordion>
+  <Accordion title="Good fit: no group semantics needed">
+    If users do not share roles and each permission is genuinely unique per user, ACL avoids the overhead of a role layer.
+  </Accordion>
+  <Accordion title="Poor fit: many users sharing the same permissions">
+    If ten users all need the same access to the same resource, you need ten separate policy rows. Use [RBAC](/models/rbac) to assign a role once and grant it to all ten users.
+  </Accordion>
+  <Accordion title="Poor fit: attribute-based conditions">
+    ACL cannot express conditions like "allow if the resource owner equals the requester." Use [ABAC](/models/abac) for attribute-based rules.
+  </Accordion>
+</AccordionGroup>

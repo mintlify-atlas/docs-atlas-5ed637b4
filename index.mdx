@@ -1,97 +1,116 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Casbin — Flexible Authorization for Go"
+description: "An open-source authorization library that supports ACL, RBAC, ABAC, and more via a flexible policy-based engine."
 ---
 
-## Setting up
+Casbin is a powerful access control library for Go that lets you enforce authorization policies without rewriting your permission logic. Define your access model in a configuration file, store your policies anywhere, and call `Enforce()` from your application code.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Get Casbin integrated and enforcing policies in under 5 minutes.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="How it works" icon="gear" href="/how-it-works">
+    Understand the PERM metamodel and how Casbin evaluates requests.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Access Control Models" icon="shield-halved" href="/models/acl">
+    Explore ACL, RBAC, ABAC, RESTful, and priority-based models.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/enforcer">
+    Browse the full Enforcer, Management, and RBAC APIs.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What Casbin does
 
-Everything you need to create world-class documentation.
+Casbin enforces access control decisions in your application. You define:
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+- **The model** — which access control paradigm to use (ACL, RBAC, ABAC, etc.)
+- **The policy** — specific rules such as "alice can read data1"
+- **The request** — a runtime check like "can alice read data1?"
 
-## Need inspiration?
+Casbin evaluates the request against the policy using your model and returns `true` or `false`.
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+## Get started
+
+<Steps>
+  <Step title="Install Casbin">
+    Add Casbin to your Go module:
+
+    ```bash
+    go get github.com/casbin/casbin/v3
+    ```
+  </Step>
+  <Step title="Define your model">
+    Create a model configuration file (`model.conf`) that describes your access control structure:
+
+    ```ini model.conf
+    [request_definition]
+    r = sub, obj, act
+
+    [policy_definition]
+    p = sub, obj, act
+
+    [policy_effect]
+    e = some(where (p.eft == allow))
+
+    [matchers]
+    m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+    ```
+  </Step>
+  <Step title="Write your policy">
+    Create a policy file (`policy.csv`) with your authorization rules:
+
+    ```csv policy.csv
+    p, alice, data1, read
+    p, bob, data2, write
+    ```
+  </Step>
+  <Step title="Enforce in your application">
+    Create an enforcer and call `Enforce()` before granting access:
+
+    ```go main.go
+    package main
+
+    import (
+        "fmt"
+        "github.com/casbin/casbin/v3"
+    )
+
+    func main() {
+        e, _ := casbin.NewEnforcer("model.conf", "policy.csv")
+
+        ok, _ := e.Enforce("alice", "data1", "read")
+        fmt.Println(ok) // true
+
+        ok, _ = e.Enforce("alice", "data1", "write")
+        fmt.Println(ok) // false
+    }
+    ```
+  </Step>
+</Steps>
+
+## Supported access control models
+
+<CardGroup cols={2}>
+  <Card title="ACL" icon="list-check" href="/models/acl">
+    Access Control Lists — direct user-to-permission mappings, with optional superuser support.
+  </Card>
+  <Card title="RBAC" icon="users" href="/models/rbac">
+    Role-Based Access Control — assign permissions to roles, assign roles to users.
+  </Card>
+  <Card title="ABAC" icon="tags" href="/models/abac">
+    Attribute-Based Access Control — use object or subject attributes in your policy rules.
+  </Card>
+  <Card title="Model syntax" icon="file-code" href="/models/model-syntax">
+    Reference for writing and customizing model configuration files.
+  </Card>
+</CardGroup>
+
+## Key features
+
+- **Model-driven** — swap your authorization model by editing a `.conf` file, no code changes required
+- **Pluggable storage** — persist policies to files, PostgreSQL, MySQL, Redis, MongoDB, and more via adapters
+- **Thread-safe** — `SyncedEnforcer` wraps the standard enforcer with a read-write mutex
+- **High performance** — `CachedEnforcer` caches enforcement decisions to minimize redundant evaluations
+- **Distributed** — watchers keep policy in sync across multiple nodes
+- **Rich matching** — built-in functions for path patterns, IP ranges, regex, and glob matching

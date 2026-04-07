@@ -1,80 +1,174 @@
 ---
 title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+description: "Get up and running with Casbin in minutes using a basic ACL model."
 ---
 
-## Get started in three steps
+This guide walks you through installing Casbin, defining a model, writing a policy, and enforcing access control in a Go program.
 
-Get your documentation site running locally and make your first customization.
+<Steps>
 
-### Step 1: Set up your local environment
+<Step title="Install Casbin">
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+Add Casbin to your Go module:
 
-### Step 2: Deploy your changes
+```bash
+go get github.com/casbin/casbin/v3
+```
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+</Step>
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+<Step title="Create a model file">
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+A model file describes the structure of your authorization logic. Create `model.conf` with the following content:
 
-### Step 3: Go live
+```ini model.conf
+[request_definition]
+r = sub, obj, act
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+[policy_definition]
+p = sub, obj, act
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = r.sub == p.sub && r.obj == p.obj && r.act == p.act
+```
+
+This is the basic ACL model. Each section has a specific role:
+
+- `[request_definition]` — the shape of an incoming request (`sub`, `obj`, `act`)
+- `[policy_definition]` — the shape of a policy rule (same fields here)
+- `[policy_effect]` — grant access if **any** matching policy has effect `allow`
+- `[matchers]` — the expression that matches a request against a policy rule
+
+<Tip>
+See [How Casbin works](/how-it-works) for a detailed walkthrough of each section.
+</Tip>
+
+</Step>
+
+<Step title="Create a policy file">
+
+A policy file lists the rules that grant access. Create `policy.csv`:
+
+```csv policy.csv
+p, alice, data1, read
+p, bob, data2, write
+```
+
+Each line starting with `p` is a policy rule. Reading the first line: alice is allowed to `read` `data1`. Bob is allowed to `write` `data2`.
+
+</Step>
+
+<Step title="Load the enforcer">
+
+Create the enforcer by pointing it at your model and policy files:
+
+```go main.go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	casbin "github.com/casbin/casbin/v3"
+)
+
+func main() {
+	e, err := casbin.NewEnforcer("model.conf", "policy.csv")
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	sub := "alice" // the subject requesting access
+	obj := "data1" // the resource being accessed
+	act := "read"  // the action being performed
+
+	allowed, err := e.Enforce(sub, obj, act)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	if allowed {
+		fmt.Println("access granted")
+	} else {
+		fmt.Println("access denied")
+	}
+}
+```
+
+Running this program prints `access granted` because the policy contains `p, alice, data1, read`.
+
+</Step>
+
+<Step title="Check a denied request">
+
+Call `Enforce` with credentials not in the policy to see a denial:
+
+```go
+// alice cannot write data1 — no matching rule
+allowed, _ := e.Enforce("alice", "data1", "write")
+fmt.Println(allowed) // false
+
+// alice has no access to data2
+allowed, _ = e.Enforce("alice", "data2", "read")
+fmt.Println(allowed) // false
+
+// bob can write data2
+allowed, _ = e.Enforce("bob", "data2", "write")
+fmt.Println(allowed) // true
+```
+
+</Step>
+
+<Step title="Manage policies at runtime">
+
+You do not need to edit the CSV file to change rules. Casbin exposes a management API for adding and removing policies while the enforcer is running.
+
+```go
+// Add a new rule: alice can also write data1
+added, err := e.AddPolicy("alice", "data1", "write")
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(added) // true
+
+// Confirm the new rule takes effect
+allowed, _ := e.Enforce("alice", "data1", "write")
+fmt.Println(allowed) // true
+
+// Remove the rule
+removed, err := e.RemovePolicy("alice", "data1", "write")
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(removed) // true
+```
+
+<Note>
+By default, `AddPolicy` and `RemovePolicy` persist changes back to the adapter (the policy file in this case). To disable automatic persistence, call `e.EnableAutoSave(false)`.
+</Note>
+
+For a complete reference of policy management methods, see the [Management API](/api/management-api).
+
+</Step>
+
+</Steps>
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="How Casbin works" icon="gear" href="/how-it-works">
+    Understand the PERM metamodel and how the enforcer evaluates requests.
+  </Card>
+  <Card title="RBAC model" icon="users" href="/models/rbac">
+    Add roles and role inheritance to your authorization model.
+  </Card>
+  <Card title="Adapters" icon="database" href="/policy/adapters">
+    Store policies in a database instead of a CSV file.
+  </Card>
+  <Card title="Enforcer API" icon="code" href="/api/enforcer">
+    Browse all enforcer methods including batch enforcement.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

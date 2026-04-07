@@ -1,0 +1,270 @@
+---
+title: "Enforcer variants"
+description: "Choose between Enforcer, SyncedEnforcer, CachedEnforcer, DistributedEnforcer, ContextEnforcer, and TransactionalEnforcer based on your application's concurrency and reliability requirements."
+---
+
+Casbin ships several enforcer types. The base `Enforcer` is the right starting point for single-goroutine use or when your application handles its own synchronization. The specialized variants wrap it to add thread safety, decision caching, distributed coordination, context propagation, and transactional policy changes.
+
+<CardGroup cols={2}>
+  <Card title="Enforcer" icon="shield" href="/api/enforcer">
+    Standard enforcer — no built-in locking. Use when access is single-threaded or externally synchronized.
+  </Card>
+  <Card title="SyncedEnforcer" icon="lock" href="/advanced/enforcers">
+    Thread-safe wrapper with read/write mutex. Suitable for most concurrent Go servers.
+  </Card>
+  <Card title="CachedEnforcer" icon="database" href="/advanced/enforcers">
+    Caches enforcement decisions to reduce repeated evaluation overhead.
+  </Card>
+  <Card title="DistributedEnforcer" icon="network" href="/advanced/enforcers">
+    Extends SyncedEnforcer with dispatcher support for multi-node policy replication.
+  </Card>
+</CardGroup>
+
+## SyncedEnforcer
+
+`SyncedEnforcer` wraps `Enforcer` with a `sync.RWMutex`. All read operations (`Enforce`, `GetPolicy`, etc.) acquire a read lock; all write operations (`AddPolicy`, `LoadPolicy`, etc.) acquire a write lock. This makes it safe to call from multiple goroutines without additional synchronization.
+
+```go
+import "github.com/casbin/casbin/v3"
+
+e, err := casbin.NewSyncedEnforcer("model.conf", "policy.csv")
+if err != nil {
+    log.Fatal(err)
+}
+
+// Safe to call from concurrent goroutines.
+allowed, err := e.Enforce("alice", "/data/1", "read")
+```
+
+### Automatic policy reloading
+
+`StartAutoLoadPolicy` launches a background goroutine that calls `LoadPolicy` on a fixed interval. This is useful when an external process updates the policy store and you want the enforcer to pick up changes without a manual trigger.
+
+```go
+import "time"
+
+// Reload policy from the adapter every 5 minutes.
+e.StartAutoLoadPolicy(5 * time.Minute)
+
+// Later, when the application shuts down:
+e.StopAutoLoadPolicy()
+
+// Check whether the background goroutine is running:
+running := e.IsAutoLoadingRunning()
+```
+
+<Note>
+`StartAutoLoadPolicy` is a no-op if a reload goroutine is already running. It is safe to call multiple times.
+</Note>
+
+`StopAutoLoadPolicy` sends a stop signal to the goroutine and returns immediately — it does not wait for the in-progress reload to finish.
+
+### Accessing the underlying lock
+
+If you need to coordinate a batch of operations atomically, you can acquire the lock directly:
+
+```go
+lock := e.GetLock()
+lock.Lock()
+defer lock.Unlock()
+
+_, _ = e.Enforcer.AddPolicy("bob", "/data/2", "write")
+_, _ = e.Enforcer.AddPolicy("bob", "/data/3", "read")
+```
+
+---
+
+## CachedEnforcer
+
+`CachedEnforcer` stores the boolean result of each `Enforce` call in an in-memory cache keyed by the request parameters. Subsequent identical requests return the cached result without re-evaluating the policy.
+
+```go
+e, err := casbin.NewCachedEnforcer("model.conf", "policy.csv")
+if err != nil {
+    log.Fatal(err)
+}
+
+// First call evaluates the policy and populates the cache.
+allowed, _ := e.Enforce("alice", "/data/1", "read")
+
+// Subsequent identical calls are served from cache.
+allowed, _ = e.Enforce("alice", "/data/1", "read")
+```
+
+<Warning>
+Cache entries are keyed only on the string representation of the request parameters. Struct parameters that implement `CacheableParam` (by providing a `GetCacheKey() string` method) are also supported. Parameters of any other type cause the cache to be bypassed for that call.
+</Warning>
+
+### Setting a cache expiration time
+
+By default entries never expire. Call `SetExpireTime` to configure a TTL:
+
+```go
+import "time"
+
+e.SetExpireTime(10 * time.Minute)
+```
+
+### Enabling and disabling the cache
+
+The cache is enabled by default. You can toggle it at runtime:
+
+```go
+// Disable the cache (e.g., during a policy reload).
+e.EnableCache(false)
+
+// Re-enable after the reload.
+e.EnableCache(true)
+```
+
+### Invalidating the cache
+
+When a policy change is made outside the cache-aware methods, invalidate manually:
+
+```go
+// Discard all cached decisions.
+_ = e.InvalidateCache()
+```
+
+`LoadPolicy` and `RemovePolicy` automatically clear the relevant cache entries, so you only need to call `InvalidateCache` when performing out-of-band policy changes.
+
+### Plugging in a custom cache backend
+
+```go
+import "github.com/casbin/casbin/v3/persist/cache"
+
+var myCache cache.Cache = // your implementation
+e.SetCache(myCache)
+```
+
+---
+
+## DistributedEnforcer
+
+`DistributedEnforcer` extends `SyncedEnforcer` with a `Dispatcher` interface. The dispatcher is responsible for propagating policy changes to other nodes in a cluster. Each node calls the `*Self` methods, which apply a change locally without broadcasting, while the dispatcher drives fan-out.
+
+```go
+e, err := casbin.NewDistributedEnforcer("model.conf", "policy.csv")
+if err != nil {
+    log.Fatal(err)
+}
+
+// Attach a dispatcher (implementation provided by the casbin ecosystem).
+e.SetDispatcher(myDispatcher)
+```
+
+The `*Self` methods (`AddPoliciesSelf`, `RemovePoliciesSelf`, `UpdatePolicySelf`, etc.) are called by the dispatcher on each node and bypass the dispatcher to avoid infinite loops:
+
+```go
+// Called by the dispatcher on each peer to apply a policy addition.
+affected, err := e.AddPoliciesSelf(
+    func() bool { return true }, // shouldPersist
+    "p", "p",
+    [][]string{{"alice", "/data/1", "read"}},
+)
+```
+
+---
+
+## ContextEnforcer
+
+`ContextEnforcer` adds `context.Context` propagation to all policy operations. This is useful when your policy adapter performs network I/O and you want request deadlines or cancellation to propagate through.
+
+```go
+// The adapter must implement persist.ContextAdapter.
+// NewContextEnforcer returns (IEnforcerContext, error).
+e, err := casbin.NewContextEnforcer("model.conf", myContextAdapter)
+if err != nil {
+    // Returns an error if the adapter does not implement persist.ContextAdapter.
+    log.Fatal(err)
+}
+
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+
+// Load policy with deadline propagation.
+_ = e.LoadPolicyCtx(ctx)
+
+// Add a policy rule using the context-aware adapter.
+_, _ = e.AddPolicyCtx(ctx, "alice", "/data/1", "read")
+```
+
+<Note>
+`NewContextEnforcer` returns `IEnforcerContext` (not `*ContextEnforcer`). It errors immediately if the provided adapter does not implement `persist.ContextAdapter`.
+</Note>
+
+---
+
+## TransactionalEnforcer
+
+`TransactionalEnforcer` adds atomic policy operations. Multiple policy changes grouped inside a transaction either all succeed or all roll back.
+
+```go
+e, err := casbin.NewTransactionalEnforcer("model.conf", myTransactionalAdapter)
+if err != nil {
+    log.Fatal(err)
+}
+
+// Convenience wrapper: commits on success, rolls back on error.
+err = e.WithTransaction(context.Background(), func(tx *casbin.Transaction) error {
+    if _, err := tx.AddPolicy("alice", "/data/1", "read"); err != nil {
+        return err
+    }
+    if _, err := tx.AddPolicy("bob", "/data/2", "write"); err != nil {
+        return err
+    }
+    return nil
+})
+```
+
+For manual control:
+
+```go
+tx, err := e.BeginTransaction(context.Background())
+if err != nil {
+    log.Fatal(err)
+}
+
+if _, err := tx.AddPolicy("charlie", "/data/3", "read"); err != nil {
+    _ = tx.Rollback()
+    log.Fatal(err)
+}
+
+if err := tx.Commit(); err != nil {
+    log.Fatal(err)
+}
+```
+
+<Note>
+`TransactionalEnforcer` requires an adapter that implements `persist.TransactionalAdapter`. `BeginTransaction` returns an error if the adapter does not satisfy this interface.
+</Note>
+
+---
+
+## Choosing an enforcer
+
+| Scenario | Recommended enforcer |
+|---|---|
+| Single goroutine, scripts, tests | `Enforcer` |
+| Multi-goroutine HTTP server | `SyncedEnforcer` |
+| High read volume, stable policy | `CachedEnforcer` |
+| Multi-node cluster | `DistributedEnforcer` |
+| Adapter with I/O + request timeouts | `ContextEnforcer` |
+| Atomic batch policy changes | `TransactionalEnforcer` |
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Enforcer API" icon="code" href="/api/enforcer">
+    Full method reference for the base enforcer.
+  </Card>
+  <Card title="Policy adapters" icon="plug" href="/policy/adapters">
+    Connect the enforcer to a database or file-backed policy store.
+  </Card>
+  <Card title="Watchers" icon="bell" href="/policy/watchers">
+    Propagate policy changes across enforcer instances automatically.
+  </Card>
+  <Card title="Role managers" icon="users" href="/advanced/role-managers">
+    Customize how role inheritance is resolved.
+  </Card>
+</CardGroup>

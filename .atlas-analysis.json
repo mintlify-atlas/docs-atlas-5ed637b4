@@ -1,0 +1,109 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Casbin",
+  "projectDescription": "An open-source authorization library for Go that supports ACL, RBAC, and ABAC access control models via a flexible policy-based engine.",
+  "theme": "luma",
+  "primaryColor": "#29b767",
+  "lightColor": "#99c6de",
+  "darkColor": "#4f4c4a",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "how-it-works"
+            ]
+          },
+          {
+            "group": "Access Control Models",
+            "pages": [
+              "models/acl",
+              "models/rbac",
+              "models/abac",
+              "models/model-syntax"
+            ]
+          },
+          {
+            "group": "Policy Management",
+            "pages": [
+              "policy/policy-file",
+              "policy/adapters",
+              "policy/watchers",
+              "policy/filtering"
+            ]
+          },
+          {
+            "group": "Advanced Usage",
+            "pages": [
+              "advanced/role-managers",
+              "advanced/enforcers",
+              "advanced/middleware",
+              "advanced/ai-integration"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Enforcer API",
+            "pages": [
+              "api/enforcer",
+              "api/management-api",
+              "api/rbac-api"
+            ]
+          },
+          {
+            "group": "Interfaces & Adapters",
+            "pages": [
+              "api/adapter-interface",
+              "api/watcher-interface",
+              "api/role-manager-interface"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Supports ACL, RBAC, ABAC, RESTful, and priority-based access control models",
+    "Policy-based authorization using PERM metamodel (Policy, Effect, Request, Matchers)",
+    "Flexible model configuration via .conf files without code changes",
+    "Multiple enforcer variants: standard, synced (thread-safe), and cached (performance)",
+    "Pluggable adapter system for policy persistence (files, databases, etc.)",
+    "Watcher support for policy consistency across distributed nodes",
+    "Role hierarchy management including domain/tenant-scoped RBAC",
+    "Built-in matching functions: keyMatch, ipMatch, regexMatch, glob, and more",
+    "AI-powered policy generation and explanation via LLM integration",
+    "Batch enforcement and enforcement with explanation (EnforceEx)"
+  ],
+  "publicApiSurface": [
+    "NewEnforcer(params ...interface{}) (*Enforcer, error)",
+    "NewSyncedEnforcer(params ...interface{}) (*SyncedEnforcer, error)",
+    "NewCachedEnforcer(params ...interface{}) (*CachedEnforcer, error)",
+    "Enforcer.Enforce(rvals ...interface{}) (bool, error)",
+    "Enforcer.EnforceWithMatcher(matcher string, rvals ...interface{}) (bool, error)",
+    "Enforcer.EnforceEx(rvals ...interface{}) (bool, []string, error)",
+    "Enforcer.BatchEnforce(requests [][]interface{}) ([]bool, error)",
+    "Enforcer.AddPolicy(params ...string) (bool, error)",
+    "Enforcer.RemovePolicy(params ...string) (bool, error)",
+    "Enforcer.GetPolicy() ([][]string, error)",
+    "Enforcer.AddRoleForUser(user, role string, domain ...string) (bool, error)",
+    "Enforcer.GetRolesForUser(name string, domain ...string) ([]string, error)",
+    "Enforcer.GetImplicitPermissionsForUser(user string, domain ...string) ([][]string, error)",
+    "Enforcer.LoadPolicy() error",
+    "Enforcer.SavePolicy() error",
+    "Enforcer.SetAdapter(adapter persist.Adapter)",
+    "Enforcer.SetWatcher(watcher persist.Watcher) error",
+    "Enforcer.SetRoleManager(rm rbac.RoleManager)",
+    "persist.Adapter interface",
+    "persist.Watcher interface",
+    "rbac.RoleManager interface"
+  ]
+}

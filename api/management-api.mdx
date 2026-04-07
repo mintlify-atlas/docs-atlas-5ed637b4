@@ -1,0 +1,648 @@
+---
+title: 'Management API'
+description: 'Low-level policy management functions for reading, writing, and filtering policy and grouping rules.'
+---
+
+The Management API gives you direct, type-agnostic access to every section of the policy store. These functions operate on raw `[]string` rules and work with any model.
+
+For higher-level user/role helpers, see the [RBAC API](/api/rbac-api).
+
+<Note>
+Most mutating functions return `(bool, error)`. The `bool` is `true` when at least one rule was affected. All mutations respect the `autoSave` and `autoNotifyWatcher` settings.
+</Note>
+
+---
+
+## Reading subjects, objects, actions, and roles
+
+### GetAllSubjects
+
+```go
+func (e *Enforcer) GetAllSubjects() ([]string, error)
+```
+
+Returns the unique list of subjects (first field) across all `p` policy sections.
+
+```go
+subjects, err := e.GetAllSubjects()
+// ["alice", "bob", "role:admin"]
+```
+
+### GetAllNamedSubjects
+
+```go
+func (e *Enforcer) GetAllNamedSubjects(ptype string) ([]string, error)
+```
+
+Returns subjects from a specific named policy section.
+
+<ParamField path="ptype" type="string">
+  Policy type name, e.g. `"p"` or `"p2"`.
+</ParamField>
+
+---
+
+### GetAllObjects
+
+```go
+func (e *Enforcer) GetAllObjects() ([]string, error)
+```
+
+Returns unique objects (resource identifiers) across all `p` policy sections.
+
+### GetAllNamedObjects
+
+```go
+func (e *Enforcer) GetAllNamedObjects(ptype string) ([]string, error)
+```
+
+Returns objects from a specific named policy section.
+
+---
+
+### GetAllActions
+
+```go
+func (e *Enforcer) GetAllActions() ([]string, error)
+```
+
+Returns unique actions across all `p` policy sections.
+
+### GetAllNamedActions
+
+```go
+func (e *Enforcer) GetAllNamedActions(ptype string) ([]string, error)
+```
+
+Returns actions from a specific named policy section.
+
+---
+
+### GetAllRoles
+
+```go
+func (e *Enforcer) GetAllRoles() ([]string, error)
+```
+
+Returns all roles that appear in the grouping (`g`) policy sections. A role is defined as the second element of a grouping rule.
+
+### GetAllNamedRoles
+
+```go
+func (e *Enforcer) GetAllNamedRoles(ptype string) ([]string, error)
+```
+
+Returns roles from a specific named grouping policy section.
+
+---
+
+### GetAllUsers
+
+```go
+func (e *Enforcer) GetAllUsers() ([]string, error)
+```
+
+Returns subjects that are **not** roles — i.e., subjects that do not appear as the second element of any grouping rule.
+
+```go
+users, err := e.GetAllUsers()
+// ["alice", "bob"]  (not "role:admin")
+```
+
+---
+
+## Reading policy rules
+
+### GetPolicy
+
+```go
+func (e *Enforcer) GetPolicy() ([][]string, error)
+```
+
+Returns all rules from the default `p` policy section.
+
+```go
+rules, err := e.GetPolicy()
+// [["alice", "data1", "read"], ["bob", "data2", "write"]]
+```
+
+### GetNamedPolicy
+
+```go
+func (e *Enforcer) GetNamedPolicy(ptype string) ([][]string, error)
+```
+
+Returns all rules from a named policy section.
+
+<ParamField path="ptype" type="string">
+  Policy type name, e.g. `"p2"`.
+</ParamField>
+
+---
+
+### GetFilteredPolicy
+
+```go
+func (e *Enforcer) GetFilteredPolicy(fieldIndex int, fieldValues ...string) ([][]string, error)
+```
+
+Returns rules from the default `p` section where the specified fields match the given values. Empty strings in `fieldValues` act as wildcards.
+
+<ParamField path="fieldIndex" type="int">
+  The zero-based field index to start filtering from.
+</ParamField>
+<ParamField path="fieldValues" type="...string">
+  Values to match at `fieldIndex`, `fieldIndex+1`, etc.
+</ParamField>
+
+```go
+// Get all rules where field[0] == "alice"
+rules, err := e.GetFilteredPolicy(0, "alice")
+
+// Get all rules where field[1] == "data1" and field[2] == "read"
+rules, err := e.GetFilteredPolicy(1, "data1", "read")
+```
+
+### GetFilteredNamedPolicy
+
+```go
+func (e *Enforcer) GetFilteredNamedPolicy(ptype string, fieldIndex int, fieldValues ...string) ([][]string, error)
+```
+
+Like `GetFilteredPolicy` but targets a named policy section.
+
+---
+
+### GetFilteredNamedPolicyWithMatcher
+
+```go
+func (e *Enforcer) GetFilteredNamedPolicyWithMatcher(ptype string, matcher string) ([][]string, error)
+```
+
+Returns all rules from a named policy section where the custom matcher expression evaluates to `true`. The matcher is evaluated against each policy rule using the same expression engine as enforcement.
+
+<ParamField path="ptype" type="string">
+  Policy type name, e.g. `"p"`.
+</ParamField>
+<ParamField path="matcher" type="string">
+  A non-empty matcher expression referencing `p_*` tokens, e.g. `"p_sub == \"alice\""`.
+</ParamField>
+
+```go
+rules, err := e.GetFilteredNamedPolicyWithMatcher("p", `p_sub == "alice"`)
+```
+
+---
+
+### HasPolicy
+
+```go
+func (e *Enforcer) HasPolicy(params ...interface{}) (bool, error)
+```
+
+Reports whether an exact rule exists in the default `p` section. Pass either individual strings or a single `[]string`.
+
+```go
+exists, err := e.HasPolicy("alice", "data1", "read")
+exists, err := e.HasPolicy([]string{"alice", "data1", "read"})
+```
+
+### HasNamedPolicy
+
+```go
+func (e *Enforcer) HasNamedPolicy(ptype string, params ...interface{}) (bool, error)
+```
+
+Like `HasPolicy` for a named section.
+
+---
+
+## Adding policy rules
+
+### AddPolicy
+
+```go
+func (e *Enforcer) AddPolicy(params ...interface{}) (bool, error)
+```
+
+Adds a single rule to the default `p` section. Returns `false` (not affected) if the rule already exists.
+
+```go
+added, err := e.AddPolicy("alice", "data1", "read")
+```
+
+### AddNamedPolicy
+
+```go
+func (e *Enforcer) AddNamedPolicy(ptype string, params ...interface{}) (bool, error)
+```
+
+Adds a rule to a named policy section.
+
+---
+
+### AddPolicies
+
+```go
+func (e *Enforcer) AddPolicies(rules [][]string) (bool, error)
+```
+
+Adds multiple rules to the default `p` section atomically. Returns `false` if any rule already exists — no rules are added in that case.
+
+```go
+added, err := e.AddPolicies([][]string{
+    {"alice", "data1", "read"},
+    {"bob",   "data2", "write"},
+})
+```
+
+### AddNamedPolicies
+
+```go
+func (e *Enforcer) AddNamedPolicies(ptype string, rules [][]string) (bool, error)
+```
+
+Adds multiple rules to a named section.
+
+---
+
+### AddPoliciesEx
+
+```go
+func (e *Enforcer) AddPoliciesEx(rules [][]string) (bool, error)
+```
+
+Like `AddPolicies`, but skips rules that already exist instead of aborting. Non-existent rules are still added.
+
+### AddNamedPoliciesEx
+
+```go
+func (e *Enforcer) AddNamedPoliciesEx(ptype string, rules [][]string) (bool, error)
+```
+
+Like `AddPoliciesEx` for a named section.
+
+---
+
+## Removing policy rules
+
+### RemovePolicy
+
+```go
+func (e *Enforcer) RemovePolicy(params ...interface{}) (bool, error)
+```
+
+Removes an exact rule from the default `p` section. Returns `false` if the rule did not exist.
+
+```go
+removed, err := e.RemovePolicy("alice", "data1", "read")
+```
+
+### RemoveNamedPolicy
+
+```go
+func (e *Enforcer) RemoveNamedPolicy(ptype string, params ...interface{}) (bool, error)
+```
+
+Removes a rule from a named policy section.
+
+---
+
+### RemovePolicies
+
+```go
+func (e *Enforcer) RemovePolicies(rules [][]string) (bool, error)
+```
+
+Removes multiple rules from the default `p` section.
+
+### RemoveNamedPolicies
+
+```go
+func (e *Enforcer) RemoveNamedPolicies(ptype string, rules [][]string) (bool, error)
+```
+
+Removes multiple rules from a named section.
+
+---
+
+### RemoveFilteredPolicy
+
+```go
+func (e *Enforcer) RemoveFilteredPolicy(fieldIndex int, fieldValues ...string) (bool, error)
+```
+
+Removes all rules from the default `p` section where the specified fields match. Useful for bulk deletion.
+
+```go
+// Remove all rules for alice
+removed, err := e.RemoveFilteredPolicy(0, "alice")
+
+// Remove all read rules on data1
+removed, err := e.RemoveFilteredPolicy(1, "data1", "read")
+```
+
+### RemoveFilteredNamedPolicy
+
+```go
+func (e *Enforcer) RemoveFilteredNamedPolicy(ptype string, fieldIndex int, fieldValues ...string) (bool, error)
+```
+
+Like `RemoveFilteredPolicy` for a named section.
+
+---
+
+## Updating policy rules
+
+### UpdatePolicy
+
+```go
+func (e *Enforcer) UpdatePolicy(oldPolicy []string, newPolicy []string) (bool, error)
+```
+
+Replaces `oldPolicy` with `newPolicy` in the default `p` section.
+
+```go
+ok, err := e.UpdatePolicy(
+    []string{"alice", "data1", "read"},
+    []string{"alice", "data1", "write"},
+)
+```
+
+### UpdatePolicies
+
+```go
+func (e *Enforcer) UpdatePolicies(oldPolicies [][]string, newPolicies [][]string) (bool, error)
+```
+
+Replaces multiple rules in one call. `oldPolicies` and `newPolicies` must have the same length.
+
+### UpdateFilteredPolicies
+
+```go
+func (e *Enforcer) UpdateFilteredPolicies(newPolicies [][]string, fieldIndex int, fieldValues ...string) (bool, error)
+```
+
+Deletes rules matching the filter and inserts `newPolicies` as a replacement.
+
+---
+
+## Reading grouping (role) policies
+
+### GetGroupingPolicy
+
+```go
+func (e *Enforcer) GetGroupingPolicy() ([][]string, error)
+```
+
+Returns all rules from the default `g` grouping section.
+
+```go
+rules, err := e.GetGroupingPolicy()
+// [["alice", "role:admin"], ["bob", "role:reader"]]
+```
+
+### GetNamedGroupingPolicy
+
+```go
+func (e *Enforcer) GetNamedGroupingPolicy(ptype string) ([][]string, error)
+```
+
+Returns grouping rules from a named section.
+
+---
+
+### GetFilteredGroupingPolicy
+
+```go
+func (e *Enforcer) GetFilteredGroupingPolicy(fieldIndex int, fieldValues ...string) ([][]string, error)
+```
+
+Returns filtered grouping rules from the default `g` section.
+
+### GetFilteredNamedGroupingPolicy
+
+```go
+func (e *Enforcer) GetFilteredNamedGroupingPolicy(ptype string, fieldIndex int, fieldValues ...string) ([][]string, error)
+```
+
+Returns filtered grouping rules from a named section.
+
+---
+
+### HasGroupingPolicy
+
+```go
+func (e *Enforcer) HasGroupingPolicy(params ...interface{}) (bool, error)
+```
+
+Reports whether an exact grouping rule exists in the default `g` section.
+
+```go
+exists, err := e.HasGroupingPolicy("alice", "role:admin")
+```
+
+### HasNamedGroupingPolicy
+
+```go
+func (e *Enforcer) HasNamedGroupingPolicy(ptype string, params ...interface{}) (bool, error)
+```
+
+Like `HasGroupingPolicy` for a named section.
+
+---
+
+## Adding grouping (role) policies
+
+### AddGroupingPolicy
+
+```go
+func (e *Enforcer) AddGroupingPolicy(params ...interface{}) (bool, error)
+```
+
+Adds a single role inheritance rule to the default `g` section.
+
+```go
+added, err := e.AddGroupingPolicy("alice", "role:admin")
+```
+
+### AddNamedGroupingPolicy
+
+```go
+func (e *Enforcer) AddNamedGroupingPolicy(ptype string, params ...interface{}) (bool, error)
+```
+
+Adds a grouping rule to a named section.
+
+---
+
+### AddGroupingPolicies
+
+```go
+func (e *Enforcer) AddGroupingPolicies(rules [][]string) (bool, error)
+```
+
+Adds multiple grouping rules atomically. Aborts if any rule already exists.
+
+### AddNamedGroupingPolicies
+
+```go
+func (e *Enforcer) AddNamedGroupingPolicies(ptype string, rules [][]string) (bool, error)
+```
+
+Adds multiple grouping rules to a named section.
+
+---
+
+### AddGroupingPoliciesEx
+
+```go
+func (e *Enforcer) AddGroupingPoliciesEx(rules [][]string) (bool, error)
+```
+
+Like `AddGroupingPolicies`, but skips existing rules instead of aborting.
+
+### AddNamedGroupingPoliciesEx
+
+```go
+func (e *Enforcer) AddNamedGroupingPoliciesEx(ptype string, rules [][]string) (bool, error)
+```
+
+Like `AddGroupingPoliciesEx` for a named section.
+
+---
+
+## Removing grouping (role) policies
+
+### RemoveGroupingPolicy
+
+```go
+func (e *Enforcer) RemoveGroupingPolicy(params ...interface{}) (bool, error)
+```
+
+Removes a grouping rule from the default `g` section.
+
+```go
+removed, err := e.RemoveGroupingPolicy("alice", "role:admin")
+```
+
+### RemoveNamedGroupingPolicy
+
+```go
+func (e *Enforcer) RemoveNamedGroupingPolicy(ptype string, params ...interface{}) (bool, error)
+```
+
+Removes a grouping rule from a named section.
+
+---
+
+### RemoveGroupingPolicies
+
+```go
+func (e *Enforcer) RemoveGroupingPolicies(rules [][]string) (bool, error)
+```
+
+Removes multiple grouping rules from the default `g` section.
+
+### RemoveNamedGroupingPolicies
+
+```go
+func (e *Enforcer) RemoveNamedGroupingPolicies(ptype string, rules [][]string) (bool, error)
+```
+
+Removes multiple grouping rules from a named section.
+
+---
+
+### RemoveFilteredGroupingPolicy
+
+```go
+func (e *Enforcer) RemoveFilteredGroupingPolicy(fieldIndex int, fieldValues ...string) (bool, error)
+```
+
+Removes all grouping rules from the default `g` section where the specified fields match.
+
+```go
+// Remove all grouping rules where field[0] == "alice"
+removed, err := e.RemoveFilteredGroupingPolicy(0, "alice")
+```
+
+### RemoveFilteredNamedGroupingPolicy
+
+```go
+func (e *Enforcer) RemoveFilteredNamedGroupingPolicy(ptype string, fieldIndex int, fieldValues ...string) (bool, error)
+```
+
+Like `RemoveFilteredGroupingPolicy` for a named section.
+
+---
+
+## Updating grouping policies
+
+### UpdateGroupingPolicy
+
+```go
+func (e *Enforcer) UpdateGroupingPolicy(oldRule []string, newRule []string) (bool, error)
+```
+
+Replaces a single grouping rule in the default `g` section.
+
+### UpdateGroupingPolicies
+
+```go
+func (e *Enforcer) UpdateGroupingPolicies(oldRules [][]string, newRules [][]string) (bool, error)
+```
+
+Replaces multiple grouping rules in one call.
+
+### UpdateNamedGroupingPolicy
+
+```go
+func (e *Enforcer) UpdateNamedGroupingPolicy(ptype string, oldRule []string, newRule []string) (bool, error)
+```
+
+Replaces a grouping rule in a named section.
+
+### UpdateNamedGroupingPolicies
+
+```go
+func (e *Enforcer) UpdateNamedGroupingPolicies(ptype string, oldRules [][]string, newRules [][]string) (bool, error)
+```
+
+Replaces multiple grouping rules in a named section.
+
+---
+
+## Miscellaneous
+
+### AddFunction
+
+```go
+func (e *Enforcer) AddFunction(name string, function govaluate.ExpressionFunction)
+```
+
+Registers a custom function that can be called from matcher expressions.
+
+```go
+e.AddFunction("myFunc", func(args ...interface{}) (interface{}, error) {
+    return args[0].(string) == "alice", nil
+})
+// Now usable in a matcher: myFunc(r.sub)
+```
+
+---
+
+## Self-mutating methods (no watcher notification)
+
+These methods perform the same mutations as their counterparts but bypass watcher notification. They are intended for use in distributed enforcer setups where change propagation is handled by a dispatcher.
+
+| Method | Description |
+|---|---|
+| `SelfAddPolicy(sec, ptype string, rule []string)` | Add one rule without notifying the watcher |
+| `SelfAddPolicies(sec, ptype string, rules [][]string)` | Add multiple rules without notifying |
+| `SelfAddPoliciesEx(sec, ptype string, rules [][]string)` | Add, skipping duplicates, without notifying |
+| `SelfRemovePolicy(sec, ptype string, rule []string)` | Remove one rule without notifying |
+| `SelfRemovePolicies(sec, ptype string, rules [][]string)` | Remove multiple without notifying |
+| `SelfRemoveFilteredPolicy(sec, ptype string, fieldIndex int, fieldValues ...string)` | Remove filtered without notifying |
+| `SelfUpdatePolicy(sec, ptype string, oldRule, newRule []string)` | Update one rule without notifying |
+| `SelfUpdatePolicies(sec, ptype string, oldRules, newRules [][]string)` | Update multiple without notifying |

@@ -1,0 +1,311 @@
+---
+title: 'Role manager interface'
+description: 'Reference for the RoleManager, ConditionalRoleManager, and ContextRoleManager interfaces, and how to plug in a custom implementation.'
+---
+
+A role manager stores and queries the role inheritance graph. Casbin ships with a default in-memory implementation. You can replace it with a custom one — for example, to back roles with a database — by implementing the `RoleManager` interface.
+
+See [Role managers](/advanced/role-managers) for an overview of available community implementations.
+
+---
+
+## Interfaces
+
+### RoleManager
+
+```go
+type RoleManager interface {
+    // Clear resets the role manager to the initial empty state.
+    Clear() error
+    // AddLink adds an inheritance link: name1 inherits name2.
+    // domain is an optional prefix (used for multi-tenant models).
+    AddLink(name1 string, name2 string, domain ...string) error
+    // DeleteLink removes the inheritance link between name1 and name2.
+    DeleteLink(name1 string, name2 string, domain ...string) error
+    // HasLink reports whether name1 inherits name2 (directly or transitively).
+    HasLink(name1 string, name2 string, domain ...string) (bool, error)
+    // GetRoles returns the direct roles that name inherits.
+    GetRoles(name string, domain ...string) ([]string, error)
+    // GetUsers returns the direct members of a role.
+    GetUsers(name string, domain ...string) ([]string, error)
+    // GetImplicitRoles returns all roles name inherits, including transitive ones.
+    GetImplicitRoles(name string, domain ...string) ([]string, error)
+    // GetImplicitUsers returns all users that inherit a role, including transitive ones.
+    GetImplicitUsers(name string, domain ...string) ([]string, error)
+    // GetDomains returns all domains associated with a user.
+    GetDomains(name string) ([]string, error)
+    // GetAllDomains returns all known domains.
+    GetAllDomains() ([]string, error)
+    // DeleteDomain removes all role data for a domain.
+    DeleteDomain(domain string) error
+    // Match reports whether str matches pattern using the registered matching function.
+    Match(str string, pattern string) bool
+    // AddMatchingFunc registers a subject-level matching function.
+    AddMatchingFunc(name string, fn MatchingFunc)
+    // AddDomainMatchingFunc registers a domain-level matching function.
+    AddDomainMatchingFunc(name string, fn MatchingFunc)
+    // PrintRoles logs all role relationships (for debugging).
+    PrintRoles() error
+    // BuildRelationship is deprecated and no longer required.
+    BuildRelationship(name1 string, name2 string, domain ...string) error
+}
+```
+
+#### Type definitions
+
+```go
+// MatchingFunc returns true if arg1 matches arg2 (e.g. wildcard, key match).
+type MatchingFunc func(arg1 string, arg2 string) bool
+
+// LinkConditionFunc returns true when a role link is considered valid.
+type LinkConditionFunc = func(args ...string) (bool, error)
+```
+
+---
+
+### ConditionalRoleManager
+
+Extends `RoleManager` with support for conditional role links — links that are valid only when a condition function returns `true`.
+
+```go
+type ConditionalRoleManager interface {
+    RoleManager
+
+    // AddLinkConditionFunc registers a condition fn for the link userName->roleName.
+    // The link is active only when fn returns true.
+    AddLinkConditionFunc(userName, roleName string, fn LinkConditionFunc)
+    // SetLinkConditionFuncParams sets the parameters passed to fn for userName->roleName.
+    SetLinkConditionFuncParams(userName, roleName string, params ...string)
+    // AddDomainLinkConditionFunc registers a condition fn for userName->{roleName, domain}.
+    AddDomainLinkConditionFunc(user string, role string, domain string, fn LinkConditionFunc)
+    // SetDomainLinkConditionFuncParams sets parameters for the domain condition fn.
+    SetDomainLinkConditionFuncParams(user string, role string, domain string, params ...string)
+}
+```
+
+---
+
+### ContextRoleManager
+
+Extends `RoleManager` with context-aware variants of every method, enabling request cancellation and timeout propagation.
+
+```go
+type ContextRoleManager interface {
+    RoleManager
+
+    ClearCtx(ctx context.Context) error
+    AddLinkCtx(ctx context.Context, name1 string, name2 string, domain ...string) error
+    DeleteLinkCtx(ctx context.Context, name1 string, name2 string, domain ...string) error
+    HasLinkCtx(ctx context.Context, name1 string, name2 string, domain ...string) (bool, error)
+    GetRolesCtx(ctx context.Context, name string, domain ...string) ([]string, error)
+    GetUsersCtx(ctx context.Context, name string, domain ...string) ([]string, error)
+    GetDomainsCtx(ctx context.Context, name string) ([]string, error)
+    GetAllDomainsCtx(ctx context.Context) ([]string, error)
+}
+```
+
+Prefer `ContextRoleManager` when role graph lookups are backed by a remote store and you need to propagate deadlines or cancellations.
+
+---
+
+## Setting a custom role manager
+
+### SetRoleManager
+
+```go
+func (e *Enforcer) SetRoleManager(rm rbac.RoleManager)
+```
+
+Replaces the role manager for the default `g` section. This invalidates the matcher cache.
+
+```go
+import (
+    "github.com/casbin/casbin/v3"
+    defaultrolemanager "github.com/casbin/casbin/v3/rbac/default-role-manager"
+)
+
+rm := defaultrolemanager.NewRoleManager(10) // max hierarchy depth = 10
+e.SetRoleManager(rm)
+_ = e.BuildRoleLinks()
+```
+
+### SetNamedRoleManager
+
+```go
+func (e *Enforcer) SetNamedRoleManager(ptype string, rm rbac.RoleManager)
+```
+
+Replaces the role manager for a named grouping section (e.g., `"g2"`).
+
+```go
+e.SetNamedRoleManager("g2", myCustomRm)
+_ = e.BuildRoleLinks()
+```
+
+<Warning>
+Always call `BuildRoleLinks()` after setting a new role manager. The enforcer does not rebuild role links automatically when you call `SetRoleManager` directly.
+</Warning>
+
+---
+
+## Matching functions
+
+Matching functions allow wildcard or pattern-based role resolution.
+
+### AddNamedMatchingFunc
+
+```go
+func (e *Enforcer) AddNamedMatchingFunc(ptype, name string, fn rbac.MatchingFunc) bool
+```
+
+Registers a subject matching function on the role manager for `ptype`. For example, use `util.KeyMatch` so that `data*` matches `data1`.
+
+```go
+e.AddNamedMatchingFunc("g", "keyMatch", util.KeyMatch)
+```
+
+### AddNamedDomainMatchingFunc
+
+```go
+func (e *Enforcer) AddNamedDomainMatchingFunc(ptype, name string, fn rbac.MatchingFunc) bool
+```
+
+Registers a domain matching function. Useful when domain values use patterns.
+
+```go
+e.AddNamedDomainMatchingFunc("g", "keyMatch", util.KeyMatch)
+// Now "domain*" in grouping policy matches "domain1", "domain2", etc.
+```
+
+You can also set matching functions directly on a role manager instance:
+
+```go
+rm := e.GetRoleManager()
+rm.AddMatchingFunc("glob", util.GlobMatch)
+rm.AddDomainMatchingFunc("glob", util.GlobMatch)
+```
+
+---
+
+## Implementing a custom role manager
+
+The skeleton below shows the minimum required to implement `RoleManager`.
+
+```go
+package myrolemgr
+
+import "github.com/casbin/casbin/v3/rbac"
+
+type RoleManager struct {
+    // your storage fields here
+}
+
+func NewRoleManager() rbac.RoleManager {
+    return &RoleManager{}
+}
+
+func (rm *RoleManager) Clear() error {
+    // delete all role data
+    return nil
+}
+
+func (rm *RoleManager) AddLink(name1, name2 string, domain ...string) error {
+    // record that name1 inherits name2 (optionally scoped to domain)
+    return nil
+}
+
+func (rm *RoleManager) DeleteLink(name1, name2 string, domain ...string) error {
+    // remove the inheritance link
+    return nil
+}
+
+func (rm *RoleManager) HasLink(name1, name2 string, domain ...string) (bool, error) {
+    // return true if name1 inherits name2 (directly or transitively)
+    return false, nil
+}
+
+func (rm *RoleManager) GetRoles(name string, domain ...string) ([]string, error) {
+    // return direct roles for name
+    return nil, nil
+}
+
+func (rm *RoleManager) GetUsers(name string, domain ...string) ([]string, error) {
+    // return direct members of a role
+    return nil, nil
+}
+
+func (rm *RoleManager) GetImplicitRoles(name string, domain ...string) ([]string, error) {
+    // return all transitive roles (walk the graph)
+    return nil, nil
+}
+
+func (rm *RoleManager) GetImplicitUsers(name string, domain ...string) ([]string, error) {
+    return nil, nil
+}
+
+func (rm *RoleManager) GetDomains(name string) ([]string, error) {
+    return nil, nil
+}
+
+func (rm *RoleManager) GetAllDomains() ([]string, error) {
+    return nil, nil
+}
+
+func (rm *RoleManager) DeleteDomain(domain string) error {
+    return nil
+}
+
+func (rm *RoleManager) Match(str, pattern string) bool {
+    return str == pattern
+}
+
+func (rm *RoleManager) AddMatchingFunc(name string, fn rbac.MatchingFunc) {}
+
+func (rm *RoleManager) AddDomainMatchingFunc(name string, fn rbac.MatchingFunc) {}
+
+func (rm *RoleManager) PrintRoles() error { return nil }
+
+// Deprecated — implement as a no-op.
+func (rm *RoleManager) BuildRelationship(name1, name2 string, domain ...string) error {
+    return nil
+}
+```
+
+### Registering with the enforcer
+
+```go
+rm := myrolemgr.NewRoleManager()
+e.SetRoleManager(rm)
+_ = e.LoadPolicy() // rebuilds role links using the new manager
+```
+
+---
+
+## Conditional role links
+
+Use `ConditionalRoleManager` when role membership should depend on runtime conditions (e.g., time-of-day restrictions or request attributes).
+
+```go
+// Register a condition on the link alice -> role:admin
+e.AddNamedLinkConditionFunc("g", "alice", "role:admin",
+    func(args ...string) (bool, error) {
+        // args are the params set below
+        hour := args[0]
+        return hour >= "09:00" && hour <= "17:00", nil
+    },
+)
+
+// Provide the runtime parameter for this request
+e.SetNamedLinkConditionFuncParams("g", "alice", "role:admin", currentHour)
+```
+
+Domain-scoped conditional links:
+
+```go
+e.AddNamedDomainLinkConditionFunc("g", "alice", "role:admin", "domain1",
+    func(args ...string) (bool, error) {
+        return args[0] == "active", nil
+    },
+)
+e.SetNamedDomainLinkConditionFuncParams("g", "alice", "role:admin", "domain1", "active")
+```
